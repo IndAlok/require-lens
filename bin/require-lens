@@ -1,0 +1,140 @@
+#!/bin/sh
+# Require Lens launcher. POSIX shell only; requires GNU coreutils readlink.
+# It suppresses Lua init hooks (never -E, which would also discard the
+# developer's LUA_PATH/LUA_CPATH), then execs the requested interpreter.
+
+PROGRAM=require-lens
+
+print_usage() {
+  cat <<'EOF'
+Usage: require-lens --lua /absolute/path/to/lua [--format text|json] MODULE
+
+Explain how a fresh stock Lua process would resolve one module.
+
+Options:
+  --lua PATH       Trusted standalone PUC Lua 5.3/5.4/5.5 interpreter (required)
+  --format FORMAT  text (default) or json
+  -h, --help       Show this help and exit 0
+      --version    Show the version and exit 0
+  --               End options; the next argument is the module name
+
+--lua must be a trusted standalone PUC binary on Linux. Never pass an
+application such as Neovim, an arbitrary wrapper, or a project executable.
+V1 describes a fresh CLI process; it does not inspect a running application.
+EOF
+}
+
+fail() {
+  printf '%s: %s\n' "$PROGRAM" "$1" >&2
+  exit 2
+}
+
+self=$0
+case $self in
+  */*) ;;
+  *) self=$(command -v "$self" 2>/dev/null || printf '%s' "$self") ;;
+esac
+if [ -x /usr/bin/readlink ]; then
+  resolved=$(/usr/bin/readlink -f -- "$self" 2>/dev/null || true)
+  if [ -n "$resolved" ]; then self=$resolved; fi
+fi
+case $self in
+  */*) bin_dir=${self%/*} ;;
+  *) bin_dir=. ;;
+esac
+bin_dir=$(CDPATH= cd -P "$bin_dir" 2>/dev/null && pwd) || fail "cannot locate the launcher directory"
+
+version=
+for candidate in "$bin_dir/../share/require-lens/VERSION" "$bin_dir/../VERSION"; do
+  if [ -r "$candidate" ]; then
+    IFS= read -r version < "$candidate" || true
+    if [ -n "$version" ]; then break; fi
+  fi
+done
+[ -n "$version" ] || version=1.0.0
+
+help_seen=false
+version_seen=false
+stop=false
+for arg do
+  if [ "$stop" = false ]; then
+    case $arg in
+      --) stop=true ;;
+      -h|--help) help_seen=true ;;
+      --version) version_seen=true ;;
+    esac
+  fi
+done
+if [ "$help_seen" = true ]; then
+  print_usage
+  exit 0
+fi
+if [ "$version_seen" = true ]; then
+  printf '%s %s\n' "$PROGRAM" "$version"
+  exit 0
+fi
+
+lua=
+lua_seen=false
+pending=
+stop=false
+for arg do
+  if [ "$pending" = lua ]; then
+    lua=$arg
+    pending=
+    continue
+  fi
+  if [ "$pending" = format ]; then
+    pending=
+    continue
+  fi
+  if [ "$stop" = true ]; then
+    continue
+  fi
+  case $arg in
+    --) stop=true ;;
+    --lua) lua_seen=true; pending=lua ;;
+    --lua=*) lua_seen=true; lua=${arg#--lua=} ;;
+    --format) pending=format ;;
+    --format=*) ;;
+  esac
+done
+if [ -n "$pending" ]; then
+  fail "option requires a value (--lua PATH or --format text|json)"
+fi
+if [ "$lua_seen" = false ] || [ -z "$lua" ]; then
+  fail "missing required option --lua (an absolute interpreter path)"
+fi
+case $lua in
+  /*) ;;
+  *) fail "--lua requires an absolute path to a trusted PUC Lua interpreter: $lua" ;;
+esac
+if [ ! -f "$lua" ] || [ ! -x "$lua" ]; then
+  fail "--lua does not name an executable regular file: $lua"
+fi
+
+bundle=
+for candidate in "$bin_dir/../share/require-lens/require-lens.lua" \
+                 "$bin_dir/../build/require-lens.lua"; do
+  if [ -f "$candidate" ] && [ -r "$candidate" ]; then
+    bundle=$candidate
+    break
+  fi
+done
+if [ -z "$bundle" ]; then
+  fail "the Require Lens bundle was not found; run 'make build' in the source checkout or reinstall"
+fi
+
+suppressed=
+for name in LUA_INIT LUA_INIT_5_0 LUA_INIT_5_1 LUA_INIT_5_2 LUA_INIT_5_3 \
+            LUA_INIT_5_4 LUA_INIT_5_5 LUA_INIT_5_6 LUA_INIT_5_7 LUA_INIT_5_8 \
+            LUA_INIT_5_9; do
+  eval "is_set=\${$name+x}"
+  if [ "$is_set" = x ]; then
+    if [ -z "$suppressed" ]; then suppressed=$name; else suppressed="$suppressed,$name"; fi
+  fi
+done
+unset LUA_INIT LUA_INIT_5_0 LUA_INIT_5_1 LUA_INIT_5_2 LUA_INIT_5_3 \
+      LUA_INIT_5_4 LUA_INIT_5_5 LUA_INIT_5_6 LUA_INIT_5_7 LUA_INIT_5_8 LUA_INIT_5_9
+
+exec "$lua" -- "$bundle" "--rl-suppressed=$suppressed" "$@"

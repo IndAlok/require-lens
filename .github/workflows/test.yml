@@ -1,0 +1,135 @@
+name: test
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  portable-archive:
+    name: Build portable archive once
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tools/portable-ci.py pack-ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-candidate
+          path: dist/require-lens-*-portable.zip
+          if-no-files-found: error
+
+  matrix:
+    name: Lua ${{ matrix.lua }} on Ubuntu x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        lua: ["5.3.6", "5.4.8", "5.5.1"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/downloads
+          key: require-lens-sources-${{ hashFiles('Makefile', 'tools/fetch.sh') }}
+      - name: Bootstrap pinned sources
+        run: make bootstrap
+      - name: Build bundle and launcher
+        run: make build
+      - name: Fast tests
+        run: make test
+      - name: Acceptance suite for this interpreter
+        run: python3 tests/cli/run_acceptance.py --version ${{ matrix.lua }} --suite all
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.lua }}
+          path: build/test-results/
+
+  release:
+    name: Release archive and cold install
+    needs: [matrix, portable]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/downloads
+          key: require-lens-sources-${{ hashFiles('Makefile', 'tools/fetch.sh') }}
+      - run: make bootstrap
+      - run: make build
+      - run: make dist
+      - run: make verify-release
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: portable-candidate
+          path: dist
+      - run: (cd dist && sha256sum require-lens-*.tar.gz require-lens-*.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/require-lens-*.tar.gz
+            dist/require-lens-*.zip
+            dist/SHA256SUMS
+
+  portable:
+    needs: portable-archive
+    name: Portable Lua ${{ matrix.lua }} on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+        lua: ["5.3.6", "5.4.8", "5.5.1"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: portable-candidate
+          path: candidate
+      - name: Build Lua and smoke-test extracted portable ZIP
+        if: runner.os != 'Windows'
+        run: python3 tools/portable-ci.py "${{ matrix.lua }}" --archive-dir candidate
+      - name: Build Lua and smoke-test extracted portable ZIP on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          RL_VS_ARCH: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+        run: |
+          if "%RL_VS_ARCH%"=="arm64" (set "RL_VS_COMPONENT=Microsoft.VisualStudio.Component.VC.Tools.ARM64") else (set "RL_VS_COMPONENT=Microsoft.VisualStudio.Component.VC.Tools.x86.x64")
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires %RL_VS_COMPONENT% -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=%RL_VS_ARCH%
+          if errorlevel 1 exit /b 1
+          python tools\portable-ci.py "${{ matrix.lua }}" --archive-dir candidate
+
+  publish:
+    name: Publish verified tag
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release
+          path: dist
+      - name: Verify and publish assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$TAG" = "v$(cat VERSION)"
+          (cd dist && sha256sum --check SHA256SUMS)
+          gh release create "$TAG" --verify-tag --title "Require Lens ${TAG#v}" --notes-from-tag dist/*.tar.gz dist/*.zip dist/SHA256SUMS

@@ -1,0 +1,99 @@
+import json
+import subprocess
+import tarfile
+from pathlib import Path
+from rl_harness import REPO, lua_bin
+
+
+def make(target: str, *, cwd: Path, env_extra: dict[str, str] | None = None,
+         prefix: Path | None = None) -> subprocess.CompletedProcess:
+    env = {"LC_ALL": "C", "PATH": "/usr/bin:/bin", "HOME": str(cwd)}
+    if env_extra:
+        env.update(env_extra)
+    cmd = ["make", target]
+    if prefix is not None:
+        cmd.append(f"PREFIX={prefix}")
+    return subprocess.run(cmd, cwd=str(cwd), env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+
+def run_installed(prefix: Path, cwd: Path, version: str) -> subprocess.CompletedProcess:
+    env = {"LC_ALL": "C", "PATH": str(prefix / "bin") + ":/usr/bin:/bin",
+           "LUA_PATH": "", "LUA_CPATH": ""}
+    return subprocess.run(
+        [str(prefix / "bin/require-lens"), "--lua", str(lua_bin(version)),
+         "--format", "json", "math"],
+        cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+
+def run(version: str, tmp: Path, subcases: list[dict]) -> None:
+    prefix = tmp / "prefix with space"
+    foreign = prefix / "share/doc/require-lens/docs/keep.txt"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_text("existing file\n")
+    conflict = tmp / "conflict"
+    (conflict / "bin").mkdir(parents=True)
+    original = conflict / "bin/require-lens"
+    original.write_text("external\n")
+    proc = make("install", cwd=REPO, prefix=conflict)
+    assert proc.returncode != 0 and b"unowned file" in proc.stderr
+    assert original.read_text() == "external\n" and not (conflict / "share").exists()
+
+    alias = tmp / "alias"
+    alias.mkdir()
+    (alias / "bin").symlink_to(conflict / "bin", target_is_directory=True)
+    proc = make("install", cwd=REPO, prefix=alias)
+    assert proc.returncode != 0 and b"symbolic link" in proc.stderr
+    assert original.read_text() == "external\n"
+
+    proc = make("install", cwd=REPO, prefix=prefix)
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert (prefix / "bin/require-lens").is_file()
+    assert (prefix / "share/require-lens/require-lens.lua").is_file()
+    assert (prefix / "share/require-lens/install-manifest.txt").is_file()
+
+    outside = tmp / "outside cwd"
+    outside.mkdir()
+    proc = run_installed(prefix, outside, version)
+    assert proc.returncode == 0, proc.stderr.decode()
+    report = json.loads(proc.stdout.decode())
+    assert report["outcome"] == "located"
+    assert report["selected"] == {"stage": "loaded"}
+
+    script = prefix / "bin/require-lens"
+    original_script = script.read_bytes()
+    script.write_bytes(original_script + b"\n# local edit\n")
+    proc = make("uninstall", cwd=REPO, prefix=prefix)
+    assert proc.returncode != 0 and b"modified" in proc.stderr
+    assert (prefix / "share/require-lens/require-lens.lua").is_file()
+    script.write_bytes(original_script)
+    assert make("install", cwd=REPO, prefix=prefix).returncode == 0
+
+    decoy = prefix / "keep-me.txt"
+    decoy.write_text("keep\n")
+    proc = make("uninstall", cwd=REPO, prefix=prefix)
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert decoy.exists() and foreign.read_text() == "existing file\n"
+    assert not (prefix / "bin/require-lens").exists()
+    assert not (prefix / "share/require-lens/require-lens.lua").exists()
+    subcases.append({"id": "R15.source", "status": "pass",
+                     "detail": "source install, independence, uninstall"})
+
+    dist = REPO / "dist"
+    release_name = "require-lens-" + (REPO / "VERSION").read_text().strip()
+    if not (dist / f"{release_name}.tar.gz").exists():
+        proc = make("dist", cwd=REPO)
+        assert proc.returncode == 0, proc.stderr.decode()
+    with tarfile.open(dist / f"{release_name}.tar.gz") as archive:
+        archive.extractall(tmp / "unpacked")
+    release_dir = tmp / "unpacked" / release_name
+    tar_prefix = tmp / "tar prefix with space"
+    proc = make("install", cwd=release_dir, prefix=tar_prefix)
+    assert proc.returncode == 0, proc.stderr.decode()
+    proc = run_installed(tar_prefix, outside, version)
+    assert proc.returncode == 0, proc.stderr.decode()
+
+    assert (release_dir / "examples/ci/check-module.sh").is_file()
+    assert (tar_prefix / "share/doc/require-lens/examples/ci/check-module.sh").is_file()
+    subcases.append({"id": "R15.tarball", "status": "pass",
+                     "detail": "tarball install and CI example"})

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Cold-install verification: unpack the archive, install to a caller-owned
+# prefix with spaces, run smoke tests through PATH, then uninstall.
+set -euo pipefail
+export LC_ALL=C
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo"
+version=$(cat VERSION)
+name=require-lens-$version
+tools/dist.sh >/dev/null
+first_hash=$(sha256sum "dist/$name.tar.gz" | awk '{print $1}')
+tools/dist.sh >/dev/null
+second_hash=$(sha256sum "dist/$name.tar.gz" | awk '{print $1}')
+[[ "$first_hash" == "$second_hash" ]] || {
+  printf 'release archive is not reproducible: %s != %s\n' "$first_hash" "$second_hash" >&2
+  exit 1
+}
+(
+  cd dist
+  sha256sum -c SHA256SUMS
+)
+base=$(mktemp -d)
+trap 'rm -rf -- "$base"' EXIT
+work="$base/release check"
+mkdir -p "$work/unpacked" "$work/prefix with space" "$work/other cwd"
+tar -xzf "dist/$name.tar.gz" -C "$work/unpacked"
+release_dir="$work/unpacked/$name"
+make -C "$release_dir" install PREFIX="$work/prefix with space" >/dev/null
+prefix="$work/prefix with space"
+lua54="$repo/.deps/lua-5.4.8/bin/lua"
+
+run_installed() {
+  (cd "$work/other cwd" && env -i LC_ALL=C PATH="$prefix/bin:/usr/bin:/bin" \
+    LUA_PATH='' LUA_CPATH='' require-lens --lua "$lua54" --format json math > "$work/out.json")
+}
+run_installed
+grep -q '"code": "ALREADY_LOADED"' "$work/out.json"
+grep -q '"outcome": "located"' "$work/out.json"
+
+# Run acceptance cases through the installed launcher from a different cwd.
+(
+  cd "$work/other cwd"
+  REQUIRE_LENS_LAUNCHER="$prefix/bin/require-lens" \
+  REQUIRE_LENS_BUNDLE="$prefix/share/require-lens/require-lens.lua" \
+    python3 "$repo/tests/cli/run_acceptance.py" --version 5.4.8 \
+      --cases r01 r02 r03 r04 r05 r06 r14 --out "$work/results" >/dev/null
+)
+
+printf 'keep me\n' > "$prefix/keep-me.txt"
+make -C "$release_dir" uninstall PREFIX="$prefix" >/dev/null
+[[ -f "$prefix/keep-me.txt" ]]
+[[ ! -e "$prefix/bin/require-lens" ]]
+[[ ! -e "$prefix/share/require-lens/require-lens.lua" ]]
+printf 'verify-release: PASS\n'

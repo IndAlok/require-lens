@@ -1,0 +1,14 @@
+# Require Lens release Makefile. The bundle is prebuilt and runnable in place.
+SHELL := /bin/sh
+PREFIX ?= /usr/local
+.DEFAULT_GOAL := help
+.PHONY: help install uninstall
+help:
+	@printf '%s\n' \
+	  'Require Lens release targets:' \
+	  '  make install PREFIX=...   install under a caller-owned prefix' \
+	  '  make uninstall PREFIX=... remove files from the install manifest'
+install:
+	@./tools/install.sh install "$(PREFIX)"
+uninstall:
+	@./tools/install.sh uninstall "$(PREFIX)"
