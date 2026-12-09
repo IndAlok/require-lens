@@ -138,6 +138,21 @@ class PortableSymbolTests(unittest.TestCase):
                          ([], ["lua_newuserdatauv"]))
 
 
+class CompileProbeProtocolTests(unittest.TestCase):
+    def test_accepts_unix_and_windows_line_endings(self):
+        self.assertEqual(portable_launcher.decode_compile_response(b"OK\n"),
+                         ("OK", None))
+        self.assertEqual(portable_launcher.decode_compile_response(b"OK\r\n"),
+                         ("OK", None))
+
+    def test_rejects_malformed_line_endings_and_output(self):
+        for output in (b"OK", b"OK\r", b"OK\n\n", b"OK\r\r\n", b"OK\xff\n"):
+            with self.subTest(output=output):
+                response, error = portable_launcher.decode_compile_response(output)
+                self.assertIsNone(response)
+                self.assertIsInstance(error, str)
+
+
 class NativeHeaderFuzzTests(unittest.TestCase):
     def test_mutated_binary_headers_return_bounded_results(self):
         rng = random.Random(0x524C)

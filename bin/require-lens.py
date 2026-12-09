@@ -216,6 +216,23 @@ def windows_path_is_reserved(path):
     return PureWindowsPath(path).is_reserved()
 
 
+def decode_compile_response(output):
+    """Decode the one-line helper protocol across Unix and Windows text streams."""
+    try:
+        response = output.decode("ascii")
+    except UnicodeError:
+        return None, "compile-only process returned non-ASCII output"
+    if response.endswith("\r\n"):
+        response = response[:-2]
+    elif response.endswith("\n"):
+        response = response[:-1]
+    else:
+        return None, "compile-only process returned an unterminated result"
+    if "\r" in response or "\n" in response:
+        return None, "compile-only process returned multiple lines"
+    return response, None
+
+
 def compile_source(path, expected_size, expected_identity, lua, probe_path, base_env,
                   include_dependencies=False):
     if not isinstance(expected_size, int) or expected_size < 0:
@@ -272,10 +289,9 @@ def compile_source(path, expected_size, expected_identity, lua, probe_path, base
     except OSError:
         return "unknown", "target interpreter could not start the compile-only check"
 
-    try:
-        response = output.decode("ascii").rstrip("\n")
-    except UnicodeError:
-        return "unknown", "compile-only process returned non-ASCII output"
+    response, protocol_error = decode_compile_response(output)
+    if protocol_error is not None:
+        return "unknown", protocol_error
     if response == "OK":
         result = ("ok", "")
     elif response == "OK-DEPS-ERROR":

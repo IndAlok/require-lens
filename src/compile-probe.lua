@@ -1,4 +1,4 @@
--- Compile source bytes from stdin. This helper never invokes the compiled chunk.
+-- Compile bounded source bytes from stdin or a private file. Never run the chunk.
 local MAX_BYTES = 1024 * 1024
 
 local function finish(status, detail)
