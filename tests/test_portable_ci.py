@@ -107,12 +107,14 @@ class PortablePackageTests(unittest.TestCase):
                 root = "require-lens-" + (ROOT / "VERSION").read_text().strip()
                 schema = root + "/docs/schemas/require-lens-report-v1.schema.json"
                 schema_v2 = root + "/docs/schemas/require-lens-report-v2.schema.json"
+                schema_v3 = root + "/docs/schemas/require-lens-report-v3.schema.json"
                 readme = root + "/docs/report-schema.md"
                 adapter = root + "/examples/adapters/fennel_cache.lua"
                 compiler = root + "/share/require-lens/compile-probe.lua"
                 source_deps = root + "/share/require-lens/source-deps.lua"
                 self.assertIn(schema, names)
                 self.assertIn(schema_v2, names)
+                self.assertIn(schema_v3, names)
                 self.assertIn(readme, names)
                 self.assertIn(adapter, names)
                 self.assertIn(compiler, names)

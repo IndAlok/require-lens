@@ -9,7 +9,7 @@ end
 
 -- Fixed, ordered manifest. The bundle never resolves through the user's
 -- package.path or package.cpath.
-local manifest = { "util", "runtime", "bytecode", "source", "source_deps", "platform", "portable", "resolver", "elf", "rules", "render", "main" }
+local manifest = { "util", "runtime", "bytecode", "source", "source_deps", "platform", "portable", "resolver", "elf", "rules", "render", "dependency_graph", "main" }
 
 local function read_file(path)
   local handle, err = io.open(path, "rb")

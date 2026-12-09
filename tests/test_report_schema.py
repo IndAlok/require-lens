@@ -15,12 +15,13 @@ from jsonschema import Draft202012Validator
 REPO = Path(__file__).resolve().parents[1]
 SCHEMA_V1 = REPO / "docs" / "schemas" / "require-lens-report-v1.schema.json"
 SCHEMA_V2 = REPO / "docs" / "schemas" / "require-lens-report-v2.schema.json"
+SCHEMA_V3 = REPO / "docs" / "schemas" / "require-lens-report-v3.schema.json"
 LAUNCHERS = (REPO / "bin" / "require-lens", REPO / "bin" / "require-lens.py")
 
 
 def run_report(launcher: Path, lua: Path, module: str, cwd: Path,
                lua_path: str, cpath: str, redact: bool = False,
-               source_dependencies: bool = False):
+               source_dependencies: bool = False, dependency_graph: bool = False):
     command = [str(launcher), "--lua", str(lua), "--format", "json"]
     if launcher.suffix == ".py":
         command.insert(0, sys.executable)
@@ -28,6 +29,8 @@ def run_report(launcher: Path, lua: Path, module: str, cwd: Path,
         command.append("--redact")
     if source_dependencies:
         command.append("--source-dependencies")
+    if dependency_graph:
+        command.append("--dependency-graph")
     command.append(module)
     env = {
         "LC_ALL": "C",
@@ -63,6 +66,27 @@ def validate(validator: Draft202012Validator, report: dict, label: str) -> None:
             for error in errors
         )
         raise AssertionError("%s violates report schema: %s" % (label, details))
+
+
+def validate_graph_invariants(report: dict) -> None:
+    graph = report["dependency_graph"]
+    nodes = graph["nodes"]
+    by_id = {node["id"]: node for node in nodes}
+    if len(by_id) != len(nodes) or sorted(by_id) != list(range(1, len(nodes) + 1)):
+        raise AssertionError("graph node identifiers are not unique and contiguous")
+    if nodes[0]["id"] != 1 or nodes[0]["depth"] != 0:
+        raise AssertionError("graph root node is malformed")
+    if not report.get("redacted") and nodes[0]["module"] != report["module"]:
+        raise AssertionError("graph root does not identify the requested module")
+    for edge in graph["edges"]:
+        target = edge["to"]
+        if target is not None:
+            if target not in by_id or by_id[target]["module"] != edge["module"]:
+                raise AssertionError("graph edge does not match its target node")
+            if by_id[target]["status"] != edge["status"]:
+                raise AssertionError("graph edge status differs from its target")
+        elif edge["relation"] not in ("node_limit", "inspection_error"):
+            raise AssertionError("unexpanded graph edge has no limiting reason")
 
 
 def check_invalid_documents(validator: Draft202012Validator, report: dict) -> None:
@@ -109,6 +133,26 @@ def check_invalid_v2_documents(validator: Draft202012Validator, report: dict) ->
             raise AssertionError("v2 schema accepted %s" % label)
 
 
+def check_invalid_v3_documents(validator: Draft202012Validator, report: dict) -> None:
+    invalid = []
+    wrong_version = json.loads(json.dumps(report))
+    wrong_version["schema_version"] = 2
+    invalid.append(("v2 version with graph field", wrong_version))
+    exhaustive = json.loads(json.dumps(report))
+    exhaustive["dependency_graph"]["complete"] = True
+    invalid.append(("claimed complete static graph", exhaustive))
+    bad_edge = json.loads(json.dumps(report))
+    bad_edge["dependency_graph"]["edges"][0]["relation"] = "runtime-loaded"
+    invalid.append(("unknown graph relation", bad_edge))
+    leaked_path_bytes = json.loads(json.dumps(report))
+    leaked_path_bytes["redacted"] = True
+    leaked_path_bytes["dependency_graph"]["nodes"][1]["selected"]["path_hex"] = "2f746d70"
+    invalid.append(("reversible graph path in redacted report", leaked_path_bytes))
+    for label, document in invalid:
+        if validator.is_valid(document):
+            raise AssertionError("v3 schema accepted %s" % label)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lua", required=True, type=Path)
@@ -121,10 +165,13 @@ def main() -> int:
 
     schema_v1 = json.loads(SCHEMA_V1.read_text(encoding="utf-8"))
     schema_v2 = json.loads(SCHEMA_V2.read_text(encoding="utf-8"))
+    schema_v3 = json.loads(SCHEMA_V3.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema_v1)
     Draft202012Validator.check_schema(schema_v2)
+    Draft202012Validator.check_schema(schema_v3)
     validator = Draft202012Validator(schema_v1)
     validator_v2 = Draft202012Validator(schema_v2)
+    validator_v3 = Draft202012Validator(schema_v3)
     passed = 0
     with tempfile.TemporaryDirectory(prefix="require-lens-schema-") as temp:
         root = Path(temp)
@@ -132,6 +179,7 @@ def main() -> int:
         module_dir.mkdir()
         (module_dir / "schema_source.lua").write_text(
             'local dependency = require("schema_dep")\nreturn true\n', encoding="utf-8")
+        (module_dir / "schema_dep.lua").write_text("return true\n", encoding="utf-8")
         empty = root / "empty"
         empty.mkdir()
         empty_lua = str(empty / "?.lua")
@@ -193,6 +241,37 @@ def main() -> int:
                 if label == "source dependency evidence":
                     check_invalid_v2_documents(validator_v2, report)
                     passed += 3
+                passed += 1
+
+            for label, redact in (("dependency graph", False),
+                                  ("redacted dependency graph", True)):
+                status, report, output = run_report(
+                    launcher, args.lua, "schema_source", root,
+                    str(module_dir / "?.lua"), empty_c, redact=redact,
+                    dependency_graph=True,
+                )
+                if status != 0:
+                    raise AssertionError("%s returned %s" % (label, status))
+                validate(validator_v3, report, "%s via %s" % (label, launcher.name))
+                if report["schema_version"] != 3:
+                    raise AssertionError("dependency graph did not select schema v3")
+                graph = report["dependency_graph"]
+                if graph["complete"] or graph["depth"] != 1:
+                    raise AssertionError("graph overstated its scope")
+                validate_graph_invariants(report)
+                if not redact:
+                    if [(node["module"], node["status"]) for node in graph["nodes"]] != [
+                        ("schema_source", "candidate"), ("schema_dep", "candidate")
+                    ]:
+                        raise AssertionError("unexpected direct graph nodes")
+                    check_invalid_v3_documents(validator_v3, report)
+                    passed += 4
+                else:
+                    encoded = output.decode("utf-8")
+                    if "schema_source" in encoded or "schema_dep" in encoded:
+                        raise AssertionError("redacted v3 report retained module identifiers")
+                    if "path_hex" in encoded or str(module_dir) in encoded:
+                        raise AssertionError("redacted v3 report retained source paths")
                 passed += 1
 
             raw_dir = (os.fsencode(root) + b"/private-\xff-directory-"

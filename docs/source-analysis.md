@@ -59,6 +59,20 @@ with source line numbers. It handles quoted and long strings, comments and
 Lua's string-argument call form. It does not resolve those names against
 `package.path`, build a dependency graph, or execute any dependency.
 
+To also resolve the direct literal names, use `--dependency-graph`:
+
+```sh
+require-lens --lua /path/to/lua --format json --dependency-graph app.entry
+```
+
+This emits schema v3 with a bounded one-level graph. It resolves direct names
+against the same fresh-stock package state but does not inspect child source,
+recurse, invoke custom searchers, or load a module. A located candidate is not
+proof that it will load. Conditional calls, local shadowing of `require`,
+computed names, aliases, and all transitive behavior can make the graph
+incomplete. The graph always declares itself incomplete. See the
+[report schema](report-schema.md) for field and status meanings.
+
 The scan is lexical evidence, not an AST. It can include a call that is
 conditional or whose `require` name is locally shadowed. It can miss aliases,
 calls through `_G`, parenthesized function expressions, generated code and
@@ -69,6 +83,6 @@ with no literal calls does not establish that the module has no dependencies.
 The scanner runs only after the selected source compiles successfully. When the
 source is syntax-rejected, oversized, changed, or unavailable, schema v2 marks
 the analysis `unavailable`; when no source candidate was selected, it marks it
-`not_applicable`. Schema v1 remains the default and unchanged unless this flag
-is supplied. See the [report schema](report-schema.md) for both versions and
-the meaning of `located`, `blocked`, and `uncertain`.
+`not_applicable`. Schema v1 remains the default and unchanged unless an opt-in
+evidence flag is supplied. See the [report schema](report-schema.md) for all
+versions and the meaning of `located`, `blocked`, and `uncertain`.

@@ -72,6 +72,10 @@ selected source file, add `--source-dependencies`. It emits schema v2 and does
 not resolve those names or execute the source. See the
 [source-check guide](docs/source-analysis.md).
 
+To also resolve the direct literal names, use `--dependency-graph`. It emits
+schema v3 with a bounded one-level graph. It does not invoke custom searchers,
+load modules, or prove that a located candidate will run.
+
 For the portable ZIP, run `bin/require-lens.py` with Python:
 
 ```sh

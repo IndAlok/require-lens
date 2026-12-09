@@ -42,6 +42,7 @@ grep -q '"outcome": "located"' "$work/out.json"
 [[ -s "$prefix/share/doc/require-lens/examples/adapters/fennel_cache.lua" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v1.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v2.schema.json" ]]
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v3.schema.json" ]]
 
 # Run acceptance cases through the installed launcher from a different cwd.
 (

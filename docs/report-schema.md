@@ -55,6 +55,26 @@ Consumers that accept both versions should dispatch on `schema_version` and
 validate each report against its matching schema. V1 output and its enum set
 remain unchanged for callers that do not request source dependency evidence.
 
+## Schema v3: direct dependency resolution
+
+`--dependency-graph` enables the same source scan and resolves its direct
+literal module names using the fresh-stock resolver. It emits schema v3,
+validated by
+[`schemas/require-lens-report-v3.schema.json`](schemas/require-lens-report-v3.schema.json).
+The graph has a fixed depth of one: the requested module and its directly
+listed dependencies. It does not read or parse dependency source files, recurse
+into transitive dependencies, call searchers, or load modules. A `candidate`
+means a filesystem selection was statically established; it does not mean
+`require()` succeeded. `loaded` and `preloaded` describe the fresh-process
+tables observed by the diagnostic, not an initialized application.
+
+Repeated literal calls share a node, and a direct self-reference is marked as
+a cycle. Missing, provisional and otherwise uncertain resolutions are retained
+as graph nodes. The node and edge budgets are fixed in this schema. If evidence
+is truncated, the graph says so; `complete` is always `false` because lexical
+scanning and static resolution cannot establish the full runtime dependency
+graph. V1 and v2 remain unchanged when the graph option is not requested.
+
 ## Selection
 
 `selected` is JSON `null` when no selection is established. A built-in

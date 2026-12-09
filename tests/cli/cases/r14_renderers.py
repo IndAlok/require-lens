@@ -190,6 +190,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
             assert proc.stderr == b""
             if command[-1] == "--help":
                 assert b"--redact" in proc.stdout
+                assert b"--dependency-graph" in proc.stdout
         else:
             assert proc.stdout == b""
             assert proc.stderr

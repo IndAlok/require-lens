@@ -350,7 +350,8 @@ def respond(op, raw, interpreter, lua, probe_path, base_env,
         return "unknown", "path cannot be represented in the Windows ANSI code page."
 
 
-def run(lua, bundle, output_format, module, redact=False, source_dependencies=False):
+def run(lua, bundle, output_format, module, redact=False, source_dependencies=False,
+        dependency_graph=False):
     env = os.environ.copy()
     suppressed = []
     for name in sorted(env):
@@ -362,8 +363,10 @@ def run(lua, bundle, output_format, module, redact=False, source_dependencies=Fa
                "--lua", str(lua), "--format", output_format]
     if redact:
         command.append("--redact")
-    if source_dependencies:
+    if source_dependencies and not dependency_graph:
         command.append("--source-dependencies")
+    if dependency_graph:
+        command.append("--dependency-graph")
     command.extend(["--", module])
     probe_path = bundle.parent / "compile-probe.lua"
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
@@ -430,6 +433,8 @@ def main():
                         help="redact paths and recognized secret values before rendering")
     parser.add_argument("--source-dependencies", action="store_true",
                         help="list literal require calls in the selected source file")
+    parser.add_argument("--dependency-graph", action="store_true",
+                        help="resolve direct literal calls from the selected source")
     parser.add_argument("module")
     args = parser.parse_args()
     if not args.lua.is_absolute() or not args.lua.is_file():
@@ -443,7 +448,7 @@ def main():
         parser.error("bundle missing; build it with tools/bundle.lua or use a release archive")
     try:
         return run(args.lua, bundle, args.format, args.module, args.redact,
-                   args.source_dependencies)
+                   args.source_dependencies, args.dependency_graph)
     except (OSError, ValueError) as exc:
         parser.error(f"could not run diagnosis: {exc}")
 

@@ -9,6 +9,7 @@ local resolver = require("resolver")
 local elf = require("elf")
 local rules = require("rules")
 local render = require("render")
+local dependency_graph = require("dependency_graph")
 
 local M = {}
 M.VERSION = "1.0.0"
@@ -27,7 +28,7 @@ for _, name in ipairs(INIT_NAMES) do INIT_SET[name] = true end
 
 function M.usage()
   return table.concat({
-    "Usage: require-lens --lua /absolute/path/to/lua [--format text|json] MODULE",
+    "Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--dependency-graph] MODULE",
     "",
     "Explain how a fresh stock Lua process would resolve one module.",
     "",
@@ -36,6 +37,7 @@ function M.usage()
     "  --format FORMAT  text (default) or json",
     "  --redact        redact paths and recognized secret values before sharing",
     "  --source-dependencies  list literal require calls in the selected source file",
+    "  --dependency-graph  resolve direct literal require calls from the selected source",
     "  -h, --help       Show this help and exit 0",
     "      --version    Show the version and exit 0",
     "  --               End options; the next argument is the module name",
@@ -96,7 +98,7 @@ local function parse_args(raw)
   if version_seen then return { action = "version", internal_suppressed = internal_suppressed } end
 
   local options = { format = "text", lua = nil, redact = false,
-    source_dependencies = false }
+    source_dependencies = false, dependency_graph = false }
   local seen = {}
   local operands = {}
   local i = 1
@@ -116,6 +118,13 @@ local function parse_args(raw)
         util.fail("usage", "option --source-dependencies was given more than once")
       end
       seen["--source-dependencies"] = true
+      options.source_dependencies = true
+    elseif not options_done and arg == "--dependency-graph" then
+      if seen["--dependency-graph"] then
+        util.fail("usage", "option --dependency-graph was given more than once")
+      end
+      seen["--dependency-graph"] = true
+      options.dependency_graph = true
       options.source_dependencies = true
     elseif not options_done and (arg == "--lua" or arg == "--format") then
       if seen[arg] then
@@ -173,6 +182,7 @@ local function parse_args(raw)
     action = "diagnose", lua = options.lua, format = options.format,
     redact = options.redact,
     source_dependencies = options.source_dependencies,
+    dependency_graph = options.dependency_graph,
     module = operands[1], internal_suppressed = internal_suppressed,
   }
 end
@@ -299,6 +309,7 @@ function M.run(raw_args, env, io_tables, version)
     template_budget = platform.BUDGET.templates_per_stage,
     path_budget = platform.BUDGET.candidate_path_bytes,
     source_dependencies = parsed.source_dependencies,
+    dependency_graph = parsed.dependency_graph,
   }
   ctx.name_path = resolver.to_path(ctx.name, config.dirsep)
   ctx.is_dotted = ctx.name:find(".", 1, true) ~= nil
@@ -373,6 +384,10 @@ function M.run(raw_args, env, io_tables, version)
     util.fail("tool", "required inspection operation failed: " .. tostring(resolution.fatal))
   end
   local report = rules.diagnose(ctx, resolution, adapter, runtime)
+  if parsed.dependency_graph then
+    report.schema_version = 3
+    report.dependency_graph = dependency_graph.build(ctx, resolution, adapter, report)
+  end
   if parsed.redact then
     local redacted, redact_err = render.redact(report, {
       home = env("HOME"), userprofile = env("USERPROFILE"),

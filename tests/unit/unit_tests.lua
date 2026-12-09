@@ -452,6 +452,11 @@ T.test("U13 CLI argument parsing", function()
   eq(parsed.format, "json"); eq(parsed.module, "a.b"); eq(parsed.redact, true)
   eq(parsed.source_dependencies, true)
   parsed = require("main").parse_args({
+    "--lua", "/opt/lua", "--dependency-graph", "a.b",
+  })
+  eq(parsed.dependency_graph, true)
+  eq(parsed.source_dependencies, true)
+  parsed = require("main").parse_args({
     "--format=text", "--lua=/opt/lua", "--", "-odd.name",
   })
   eq(parsed.module, "-odd.name")
@@ -462,6 +467,8 @@ T.test("U13 CLI argument parsing", function()
     { "--lua", "/x", "--redact", "--redact", "a" }))
   assert(not pcall(require("main").parse_args,
     { "--lua", "/x", "--source-dependencies", "--source-dependencies", "a" }))
+  assert(not pcall(require("main").parse_args,
+    { "--lua", "/x", "--dependency-graph", "--dependency-graph", "a" }))
 end)
 
 T.test("U14 finding codes and canonical order", function()

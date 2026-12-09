@@ -375,7 +375,8 @@ function M.redact(report, context)
   end)
 
   local module_replacements = {}
-  if rawget(report, "schema_version") == 2 then
+  local schema_version = rawget(report, "schema_version")
+  if schema_version == 2 or schema_version == 3 then
     local module_names = {}
     local used_module_names = {}
     local top_module = rawget(report, "module")
@@ -386,6 +387,15 @@ function M.redact(report, context)
     if type_value(dependencies) == "table" then
       for _, dependency in raw_next, dependencies do
         local name = type_value(dependency) == "table" and rawget(dependency, "module") or nil
+        if type_value(name) == "string" then used_module_names[name] = true end
+      end
+    end
+    local graph = rawget(report, "dependency_graph")
+    local graph_nodes = type_value(graph) == "table" and rawget(graph, "nodes") or nil
+    if type_value(graph_nodes) == "table" then
+      for _, graph_node in raw_next, graph_nodes do
+        local name = type_value(graph_node) == "table"
+          and rawget(graph_node, "module") or nil
         if type_value(name) == "string" then used_module_names[name] = true end
       end
     end
@@ -452,6 +462,66 @@ function M.redact(report, context)
   return result
 end
 
+local function selected_json(selected, indent, redacted)
+  if selected == nil then return "null" end
+  local lines = { "{" }
+  local has_path = selected.path ~= nil
+  lines[#lines + 1] = indent .. '  "stage": ' .. q(selected.stage)
+    .. (has_path and "," or "")
+  if has_path then
+    append_path_fields(lines, indent .. "  ", "path", selected.path, false, redacted)
+  end
+  lines[#lines + 1] = indent .. "}"
+  return table.concat(lines, "\n")
+end
+
+local function append_dependency_graph(lines, graph, redacted)
+  lines[#lines + 1] = '  "dependency_graph": {'
+  lines[#lines + 1] = '    "method": ' .. q(graph.method) .. ","
+  lines[#lines + 1] = '    "complete": false,'
+  lines[#lines + 1] = '    "truncated": ' .. tostring(graph.truncated) .. ","
+  lines[#lines + 1] = '    "depth": ' .. tostring(graph.depth) .. ","
+  lines[#lines + 1] = '    "limits": { "nodes": '
+    .. tostring(graph.limits.nodes) .. ', "edges": ' .. tostring(graph.limits.edges) .. " },"
+  if #graph.nodes == 0 then
+    lines[#lines + 1] = '    "nodes": [],'
+  else
+    lines[#lines + 1] = '    "nodes": ['
+    for index, item in ipairs(graph.nodes) do
+      local comma = index < #graph.nodes and "," or ""
+      lines[#lines + 1] = "      {"
+      lines[#lines + 1] = '        "id": ' .. tostring(item.id) .. ","
+      lines[#lines + 1] = '        "module": ' .. q(item.module) .. ","
+      lines[#lines + 1] = '        "depth": ' .. tostring(item.depth) .. ","
+      lines[#lines + 1] = '        "status": ' .. q(item.status) .. ","
+      lines[#lines + 1] = '        "selected": '
+        .. selected_json(item.selected, "        ", redacted)
+      lines[#lines + 1] = "      }" .. comma
+    end
+    lines[#lines + 1] = "    ],"
+  end
+  if #graph.edges == 0 then
+    lines[#lines + 1] = '    "edges": [],'
+  else
+    lines[#lines + 1] = '    "edges": ['
+    for index, edge in ipairs(graph.edges) do
+      local comma = index < #graph.edges and "," or ""
+      lines[#lines + 1] = "      {"
+      lines[#lines + 1] = '        "from": ' .. tostring(edge.from) .. ","
+      lines[#lines + 1] = '        "to": '
+        .. (edge.to == nil and "null" or tostring(edge.to)) .. ","
+      lines[#lines + 1] = '        "module": ' .. q(edge.module) .. ","
+      lines[#lines + 1] = '        "line": ' .. tostring(edge.line) .. ","
+      lines[#lines + 1] = '        "relation": ' .. q(edge.relation) .. ","
+      lines[#lines + 1] = '        "status": ' .. q(edge.status)
+      lines[#lines + 1] = "      }" .. comma
+    end
+    lines[#lines + 1] = "    ],"
+  end
+  lines[#lines + 1] = '    "limitations": ' .. string_array(graph.limitations)
+  lines[#lines + 1] = "  }"
+end
+
 function M.json(report)
   local lines = {}
   local findings = sorted_copy(report.findings)
@@ -514,7 +584,7 @@ function M.json(report)
     lines[#lines + 1] = "  ],"
   end
   lines[#lines + 1] = '  "limits": ' .. string_array(report.limits)
-    .. (report.source_analysis ~= nil and "," or "")
+    .. ((report.source_analysis ~= nil or report.dependency_graph ~= nil) and "," or "")
   if report.source_analysis ~= nil then
     local analysis = report.source_analysis
     lines[#lines + 1] = '  "source_analysis": {'
@@ -540,7 +610,10 @@ function M.json(report)
     if analysis.reason ~= nil then
       lines[#lines + 1] = '    "reason": ' .. q(analysis.reason)
     end
-    lines[#lines + 1] = "  }"
+    lines[#lines + 1] = "  }" .. (report.dependency_graph ~= nil and "," or "")
+  end
+  if report.dependency_graph ~= nil then
+    append_dependency_graph(lines, report.dependency_graph, report.redacted)
   end
   lines[#lines + 1] = "}"
   return table.concat(lines, "\n") .. "\n"
@@ -659,6 +732,31 @@ function M.text(report)
       lines[#lines + 1] = "  " .. display(analysis.reason)
     else
       lines[#lines + 1] = "  No source file was available to scan."
+    end
+  end
+  if report.dependency_graph ~= nil then
+    local graph = report.dependency_graph
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Direct dependency graph (incomplete):"
+    for _, item in ipairs(graph.nodes) do
+      local selected = item.selected
+      local location = selected and selected.path
+        and (" at " .. display(selected.path))
+        or (selected and (" via " .. display(selected.stage)) or "")
+      lines[#lines + 1] = string.format("  [%d] %s: %s%s",
+        item.id, display(item.module), display(item.status), location)
+    end
+    for _, edge in ipairs(graph.edges) do
+      local target = edge.to and ("[" .. tostring(edge.to) .. "]") or "[not expanded]"
+      lines[#lines + 1] = string.format("  [%d] --require('%s') at line %d--> %s (%s, %s)",
+        edge.from, display(edge.module), edge.line, target,
+        display(edge.status), display(edge.relation))
+    end
+    if graph.truncated then
+      lines[#lines + 1] = "  Graph stopped at a configured resource limit."
+    end
+    for _, limitation in ipairs(graph.limitations) do
+      lines[#lines + 1] = "  Limit: " .. display(limitation)
     end
   end
   if #report.limits > 0 then

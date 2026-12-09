@@ -7,7 +7,7 @@ PROGRAM=require-lens
 
 print_usage() {
   cat <<'EOF'
-Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--redact] MODULE
+Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--redact] [--dependency-graph] MODULE
 
 Explain how a fresh stock Lua process would resolve one module.
 
@@ -15,6 +15,7 @@ Options:
   --lua PATH       Trusted standalone PUC Lua 5.1-5.5 or LuaJIT 2.1 interpreter (required)
   --format FORMAT  text (default) or json
   --redact         Redact paths and recognized secret values before sharing
+  --dependency-graph  Resolve direct literal require calls from selected source
   -h, --help       Show this help and exit 0
       --version    Show the version and exit 0
   --               End options; the next argument is the module name

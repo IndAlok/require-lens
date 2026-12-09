@@ -218,6 +218,15 @@ def smoke(lua, extracted, tmp):
     safe_finding = next(f for f in safe_report["findings"] if f["code"] == "LUA_FILE")
     assert "compiler accepted" in safe_finding["evidence"].lower()
     assert not safe_marker.exists(), "portable compile-only check executed source"
+    graph_report = subprocess.run(
+        [*command, "--dependency-graph", "source_safe"], cwd=cwd, env=env,
+        capture_output=True, timeout=15)
+    assert graph_report.returncode == 0, (graph_report.stdout, graph_report.stderr)
+    graph = json.loads(graph_report.stdout)
+    assert graph["schema_version"] == 3
+    assert graph["dependency_graph"]["complete"] is False
+    assert graph["dependency_graph"]["nodes"][1]["module"] == "portable.dep"
+    assert not safe_marker.exists(), "portable graph inspection executed source"
     (first / "source_bad.lua").write_text("local = not valid Lua\n")
     bad_report = scan("source_bad", 1)
     bad_finding = next(f for f in bad_report["findings"] if f["code"] == "LUA_FILE")
