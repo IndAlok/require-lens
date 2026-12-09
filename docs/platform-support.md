@@ -1,16 +1,47 @@
 # Platform support
 
-The portable launcher requires Python 3.9+ and stock PUC Lua 5.3, 5.4 or 5.5.
-Linux also has a shell launcher with deeper ELF inspection.
+The portable launcher requires Python 3.9+ and supports PUC Lua 5.1–5.5 and
+LuaJIT 2.1. Full LuaJIT integration is verified on Linux x86-64; LuaJIT is not
+currently covered on macOS, Windows or ARM64. Linux also has a shell launcher
+with deeper ELF inspection.
 
-The Linux shell launcher requires `/bin/sh`, GNU `stat` and GNU `readelf`.
+The Linux shell launcher requires `/bin/sh`, GNU `stat` and GNU `timeout`.
+GNU `head` enables bounded Lua source compilation, bytecode checks and native
+header checks; GNU `readelf` adds native symbol checks. Both are optional.
+Without `head`, module selection is still reported, but source and bytecode
+checks are uncertain when relevant. Without `readelf`, native symbol evidence
+is unavailable. The portable launcher uses a bounded Python regular-file read
+for source checks and does not require GNU tools.
 
 | System | Launcher | Native module checks |
 | --- | --- | --- |
-| Linux x86-64 | Shell or portable Python | The shell launcher checks ELF identity, entry points and Lua C API imports with GNU `readelf`. |
+| Linux x86-64 | Shell or portable Python | The shell launcher checks ELF identity, entry points, Lua C API imports, and direct `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH` and `DT_FLAGS_1` declarations with GNU `readelf`. It does not resolve the dependency graph. |
 | Linux ARM64 | Portable Python | Identifies ELF files; export and import checks are unavailable. |
 | macOS x64 and ARM64 | Portable Python | Checks Mach-O architecture and file type; inspects symbols with `/usr/bin/nm`. |
 | Windows x64 and ARM64 | Portable Python | Checks PE architecture and DLL type; inspects symbols when LLVM is installed. |
 
-The release workflow tests Lua 5.3.6, 5.4.8 and 5.5.1 on its hosted runners.
+## CI coverage
+
+| Coverage | Runtimes and systems | Depth |
+| --- | --- | --- |
+| Full Linux suite | PUC Lua 5.1.5, 5.2.4, 5.3.6, 5.4.8, 5.4.8 int32, 5.5.1; LuaJIT 2.1 at commit `b82d612` | Unit, property, differential, CLI, native fixture, security and release-install tests |
+| Portable platform matrix | Linux x64, Linux ARM64, macOS x64/ARM64, Windows x64/ARM64 | Builds PUC Lua and runs the portable archive's real-load, shadowing, init-hook, miss and native checks |
+| Portable runtime matrix | PUC Lua 5.1.5–5.5.1 on Linux x64 | Runs the extracted archive against each runtime |
+| Python compatibility | Python 3.9 and 3.14 on Linux x64 | Syntax, archive-extraction tests and a portable archive smoke test |
+
+The Linux x64 suite is the only full acceptance suite. It includes
+bytecode-header and compile-only source differential checks for all seven
+pinned local runtimes. Other
+operating systems and architectures receive portable-launcher smoke coverage;
+those jobs do not establish full native-loader parity. Windows native symbol inspection depends
+on the runner's LLVM tools, while Linux ARM64 portable inspection reports ELF
+symbol availability as unknown. GitHub-hosted job results are authoritative;
+the matrix above describes configured coverage, not proof that an unrun job
+passed.
+
+Both launchers apply the bounded Lua bytecode-header and source syntax checks.
+The seven-runtime differential suite verifies PUC Lua and LuaJIT on Linux
+x86-64; each portable platform job runs bytecode and source smoke cases with
+its representative PUC Lua version.
+
 Unknown or unavailable native evidence is reported as uncertain.

@@ -7,18 +7,19 @@ PROGRAM=require-lens
 
 print_usage() {
   cat <<'EOF'
-Usage: require-lens --lua /absolute/path/to/lua [--format text|json] MODULE
+Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--redact] MODULE
 
 Explain how a fresh stock Lua process would resolve one module.
 
 Options:
-  --lua PATH       Trusted standalone PUC Lua 5.3/5.4/5.5 interpreter (required)
+  --lua PATH       Trusted standalone PUC Lua 5.1-5.5 or LuaJIT 2.1 interpreter (required)
   --format FORMAT  text (default) or json
+  --redact         Redact paths and recognized secret values before sharing
   -h, --help       Show this help and exit 0
       --version    Show the version and exit 0
   --               End options; the next argument is the module name
 
---lua must be a trusted standalone PUC binary on Linux. Never pass an
+--lua must be a trusted standalone Lua binary on Linux. Never pass an
 application such as Neovim, an arbitrary wrapper, or a project executable.
 V1 describes a fresh CLI process; it does not inspect a running application.
 EOF
@@ -42,7 +43,7 @@ case $self in
   */*) bin_dir=${self%/*} ;;
   *) bin_dir=. ;;
 esac
-bin_dir=$(CDPATH= cd -P "$bin_dir" 2>/dev/null && pwd) || fail "cannot locate the launcher directory"
+bin_dir=$(CDPATH='' cd -P "$bin_dir" 2>/dev/null && pwd) || fail "cannot locate the launcher directory"
 
 version=
 for candidate in "$bin_dir/../share/require-lens/VERSION" "$bin_dir/../VERSION"; do
@@ -107,7 +108,7 @@ if [ "$lua_seen" = false ] || [ -z "$lua" ]; then
 fi
 case $lua in
   /*) ;;
-  *) fail "--lua requires an absolute path to a trusted PUC Lua interpreter: $lua" ;;
+  *) fail "--lua requires an absolute path to a trusted Lua interpreter: $lua" ;;
 esac
 if [ ! -f "$lua" ] || [ ! -x "$lua" ]; then
   fail "--lua does not name an executable regular file: $lua"
@@ -130,6 +131,8 @@ for name in LUA_INIT LUA_INIT_5_0 LUA_INIT_5_1 LUA_INIT_5_2 LUA_INIT_5_3 \
             LUA_INIT_5_4 LUA_INIT_5_5 LUA_INIT_5_6 LUA_INIT_5_7 LUA_INIT_5_8 \
             LUA_INIT_5_9; do
   eval "is_set=\${$name+x}"
+  # ShellCheck cannot follow the indirect assignment above.
+  # shellcheck disable=SC2154
   if [ "$is_set" = x ]; then
     if [ -z "$suppressed" ]; then suppressed=$name; else suppressed="$suppressed,$name"; fi
   fi

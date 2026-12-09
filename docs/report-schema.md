@@ -10,6 +10,7 @@ paths, so two identical runs are byte-identical.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `schema_version` | integer | Always `1` for this schema. |
+| `redacted` | boolean, optional | Present as `true` when the report was rendered with `--redact`. |
 | `module` | string | The validated module name, unchanged. |
 | `runtime` | object | The requested interpreter and the process model. |
 | `outcome` | string | `located`, `blocked` or `uncertain`. |
@@ -19,10 +20,40 @@ paths, so two identical runs are byte-identical.
 | `limits` | array | Human-readable inspection limits and assumptions. |
 
 The keys appear in the order shown above. `runtime` keys appear in the order
-`executable`, optional `executable_hex`, `version`, `model`, `init_suppressed`.
+`executable`, optional `executable_hex`, `version`, `runtime_name`, `family`,
+`implementation`, `integer_representation`, `searchers_field`, `model`,
+`init_suppressed`.
 `version` is the interpreter's `_VERSION` value. `model` is `fresh-stock`.
 `init_suppressed` lists the `LUA_INIT*` variables the launcher removed; it is a
 documented v1 extension.
+
+The machine-readable v1 schema is
+[`schemas/require-lens-report-v1.schema.json`](schemas/require-lens-report-v1.schema.json).
+It describes the static CLI report only. The cooperative in-process diagnostics
+API has a separate Lua return value and is not represented by this schema.
+Schema v1 is closed: adding or removing a field, changing a field's meaning, or
+adding an enum value requires a new `schema_version` and schema document. This
+lets consumers reject unknown report shapes rather than silently misread them.
+
+## Schema v2: optional source evidence
+
+Schema v1 remains the default. Passing `--source-dependencies` selects schema
+v2, validated by
+[`schemas/require-lens-report-v2.schema.json`](schemas/require-lens-report-v2.schema.json).
+V2 keeps the v1 resolution fields and adds a required `source_analysis` object.
+Its lexical evidence is always marked incomplete, is limited to the selected
+compiler-accepted source, and does not resolve the listed module names.
+
+`source_analysis.status` is `partial` when the scan ran, `unavailable` when a
+selected source could not be scanned, or `not_applicable` when the operation
+did not select a source file. `literal_requires` contains module names and line
+numbers. `dynamic_calls`, `unsupported_literals`, and `truncated` describe
+observed gaps. The schema does not describe a dependency graph or assert that
+the listed expressions execute.
+
+Consumers that accept both versions should dispatch on `schema_version` and
+validate each report against its matching schema. V1 output and its enum set
+remain unchanged for callers that do not request source dependency evidence.
 
 ## Selection
 
@@ -42,8 +73,14 @@ Each candidate has `stage`, `path` and `state`, in actual search order.
 - `unreadable`: permission or another inspection failure prevents a decision.
 - `selected`: the established first readable match.
 - `shadowed`: a later readable match that `require` will not use.
+- `possible`: a candidate may be selected because an earlier search result is
+  uncertain.
 - `provisional`: the first readable match, but an earlier candidate could not
   be inspected, so `selected` is `null`.
+- `entrypoint_unconfirmed`: the first readable root library exists, but static
+  inspection did not establish its all-in-one entry point.
+- `possible_selection`: an earlier root-library candidate may change which
+  readable root library supplies the requested entry point.
 - `uninspected`: a special file, race, tool failure or other limit prevented
   classification.
 
@@ -58,7 +95,7 @@ sorted by the canonical code order below, then by evidence bytes:
 | --- | --- |
 | `ALREADY_LOADED` | A truthy `package.loaded` entry wins. |
 | `PRELOADED` | A function in `package.preload` wins. |
-| `LUA_FILE` | A Lua file was located. Its execution was not checked. |
+| `LUA_FILE` | A Lua file was selected. Source evidence may include a target-compiler syntax result without invoking the chunk; bytecode evidence is limited to a bounded header check. |
 | `C_FILE` | A native file has a usable entry point in its own `.dynsym`. |
 | `SHADOWED` | One or more later readable candidates are shadowed. |
 | `NO_MATCH` | The modeled search was exhausted with no readable candidate. |
@@ -68,9 +105,8 @@ sorted by the canonical code order below, then by evidence bytes:
 | `ABI_IMPORT_HINT` | A strong undefined import suggests a C API header mismatch. |
 | `INSPECTION_LIMIT` | A relevant inspection limit prevents a definite answer. |
 
-`DIRECTORY_MATCH` and the optional `*_hex` fields are documented v1
-extensions. New finding codes and fields may be added in later versions; a
-breaking change increments `schema_version`.
+`DIRECTORY_MATCH` and the optional `*_hex` fields are part of v1. Any report
+shape or enum change requires a new version.
 
 ## Path bytes and redaction
 
@@ -80,17 +116,17 @@ replaces each invalid byte with U+FFFD and a sibling `path_hex` or
 `executable_hex` field contains lowercase hex of the exact original bytes.
 Decode the hex field to recover the path exactly.
 
-Before sharing a report, redact `runtime.executable`, `selected.path`, each
-candidate `path`, and paths embedded in `evidence` and `limits`. The
-[redaction guide](redaction.md) shows what to remove and how to keep the
-report useful.
+Use `--redact` to replace report paths and recognized secret values before
+rendering. Redacted path fields omit the reversible `*_hex` extension. The
+[redaction guide](redaction.md) documents placeholders and its limits; review
+reports containing arbitrary error or user-generated text before sharing.
 
 ## Outcomes and exit statuses
 
 | Outcome | Exit | Meaning |
 | --- | ---: | --- |
 | `located` | 0 | Built-in/preload/source located, or native file passes the supported static checks. |
-| `blocked` | 1 | Exhaustive modeled search missed, or the selected native file has a proven format mismatch. |
+| `blocked` | 1 | Exhaustive modeled search missed, or static evidence proves the selected Lua/native file will be rejected before its module body runs. |
 | `uncertain` | 3 | Likely ABI mismatch, unconfirmed entry point, unknown inspection or relevant limit. |
 | none | 2 | Invalid CLI/runtime, or the tool itself cannot start or fulfill a required operation. |
 
@@ -98,7 +134,10 @@ For outcomes, stdout contains exactly one report. Exit 2 writes an error to
 stderr and leaves stdout empty. `--help` and `--version` exit 0. A `located`
 result is a preflight result: it does not show that the module ran.
 
-## Minimal example
+## Example excerpt
+
+This excerpt shows the selection and findings fields; it omits runtime fields
+for brevity and is not a complete schema-valid report.
 
 ```json
 {

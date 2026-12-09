@@ -2,9 +2,10 @@
 """Build pinned stock Lua and test the portable archive from a clean directory."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -13,9 +14,93 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
+ARCHIVE_MEMBER_LIMIT = 512
+ARCHIVE_BYTE_LIMIT = 32 * 1024 * 1024
+SOURCE_ARCHIVE_DOWNLOAD_LIMIT = 4 * 1024 * 1024
+
+
+def extract_source_archive(archive_path, destination):
+    """Extract the pinned Lua source tarball with Python 3.9-compatible checks."""
+    destination.mkdir(parents=True, exist_ok=False)
+    root = destination.resolve()
+    with tarfile.open(archive_path, mode="r:gz") as archive:
+        members = []
+        for member in archive:
+            members.append(member)
+            if len(members) > ARCHIVE_MEMBER_LIMIT:
+                raise ValueError("source archive exceeds the member limit")
+        paths = {}
+        total_size = 0
+        for member in members:
+            name = member.name
+            path = PurePosixPath(name)
+            if (not name or "\\" in name or ":" in name or path.is_absolute()
+                    or path == PurePosixPath(".")
+                    or any(part in ("", ".", "..") for part in path.parts)):
+                raise ValueError("source archive contains an unsafe path")
+            if not (member.isdir() or member.isfile()):
+                raise ValueError("source archive contains a link or special file")
+            key = path.as_posix().rstrip("/")
+            if not key or key in paths:
+                raise ValueError("source archive contains a duplicate path")
+            paths[key] = member
+            if member.isfile():
+                if member.size < 0 or member.size > ARCHIVE_BYTE_LIMIT:
+                    raise ValueError("source archive member exceeds the byte limit")
+                total_size += member.size
+                if total_size > ARCHIVE_BYTE_LIMIT:
+                    raise ValueError("source archive exceeds the expanded byte limit")
+
+        file_paths = {name for name, member in paths.items() if member.isfile()}
+        for name in paths:
+            path = PurePosixPath(name)
+            if any(parent.as_posix() in file_paths for parent in path.parents):
+                raise ValueError("source archive places a child under a file")
+            if name in file_paths and any(other.startswith(name + "/") for other in paths):
+                raise ValueError("source archive places a child under a file")
+
+        def safe_target(relative):
+            target = root
+            for part in PurePosixPath(relative).parts:
+                target = target / part
+            if not target.resolve().is_relative_to(root):
+                raise ValueError("source archive path escapes its destination")
+            return target
+
+        for name, member in paths.items():
+            if member.isdir():
+                target = safe_target(name)
+                target.mkdir(parents=True, exist_ok=True)
+                if target.is_symlink() or not target.is_dir():
+                    raise ValueError("source archive path changed during extraction")
+
+        for name, member in paths.items():
+            if not member.isfile():
+                continue
+            target = safe_target(name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            parent = target.parent
+            while parent != root:
+                if parent.is_symlink() or not parent.is_dir():
+                    raise ValueError("source archive path changed during extraction")
+                parent = parent.parent
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError("source archive member could not be read")
+            with source, target.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            if os.name != "nt":
+                target.chmod(member.mode & 0o755)
+
+
+def verify_source_archive(archive, expected):
+    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if actual != expected:
+        raise ValueError("source archive SHA-256 mismatch")
 
 
 def build_lua(version, tmp):
@@ -25,11 +110,14 @@ def build_lua(version, tmp):
     name = f"lua-{version}.tar.gz"
     archive = tmp / name
     with urllib.request.urlopen(f"https://www.lua.org/ftp/{name}", timeout=45) as response:
-        archive.write_bytes(response.read())
-    assert hashlib.sha256(archive.read_bytes()).hexdigest() == expected
-    with tarfile.open(archive) as tar:
-        tar.extractall(tmp, filter="data")
-    source = tmp / f"lua-{version}" / "src"
+        data = response.read(SOURCE_ARCHIVE_DOWNLOAD_LIMIT + 1)
+        if len(data) > SOURCE_ARCHIVE_DOWNLOAD_LIMIT or response.read(1):
+            raise ValueError("Lua source archive exceeds the download limit")
+        archive.write_bytes(data)
+    verify_source_archive(archive, expected)
+    extracted = tmp / "source"
+    extract_source_archive(archive, extracted)
+    source = extracted / f"lua-{version}" / "src"
     files = sorted(p.name for p in source.glob("*.c")
                    if p.name not in {"luac.c", "onelua.c", "ltests.c"})
     lua = tmp / ("lua.exe" if WINDOWS else "lua")
@@ -45,10 +133,36 @@ def build_lua(version, tmp):
 
 def smoke(lua, extracted, tmp):
     launcher = extracted / "bin/require-lens.py"
+    diagnostics = extracted / "share/require-lens/diagnostics.lua"
+    adapter = extracted / "examples/adapters/fennel_cache.lua"
     first, second = tmp / "app space", tmp / "installed"
     cwd = tmp / "outside"
     for directory in (first, second, cwd):
         directory.mkdir()
+    diagnostic_smoke = tmp / "diagnostics-smoke.lua"
+    diagnostic_smoke.write_text(
+        'local api = dofile(arg[1])\n'
+        'assert(api.API_VERSION == 1)\n'
+        'local report = api.snapshot()\n'
+        'assert(report.observation == "cooperative-live")\n'
+        'assert(report.package.available == true)\n'
+    )
+    diagnostic_env = {key: value for key, value in os.environ.items()
+                      if not key.upper().startswith(("LUA_INIT", "LUA_PATH", "LUA_CPATH"))}
+    subprocess.run([str(lua), str(diagnostic_smoke), str(diagnostics)],
+                   cwd=cwd, env=diagnostic_env, check=True, timeout=15)
+    adapter_smoke = tmp / "adapter-smoke.lua"
+    adapter_smoke.write_text(
+        'local api = dofile(arg[1])\n'
+        'local adapter = dofile(arg[2])\n'
+        'assert(api.register_adapter(adapter))\n'
+        'local result = assert(api.run_adapter(adapter.id, "findings", '
+        '{ cache = { status = "corrupt" } }, { allow_execution = true }))\n'
+        'assert(result.outcome == "ok")\n'
+        'assert(result.data[1].id == "fennel.cache.corrupt")\n'
+    )
+    subprocess.run([str(lua), str(adapter_smoke), str(diagnostics), str(adapter)],
+                   cwd=cwd, env=diagnostic_env, check=True, timeout=15)
     marker = cwd / "INIT-RAN"
     (first / "check.lua").write_text('return "first"\n')
     (second / "check.lua").write_text('return "second"\n')
@@ -63,8 +177,9 @@ def smoke(lua, extracted, tmp):
     env["LUA_INIT"] = 'io.open("INIT-RAN", "w"):close()'
     command = [sys.executable, str(launcher), "--lua", str(lua), "--format", "json"]
 
-    def scan(name, expected):
-        result = subprocess.run([*command, name], cwd=cwd, env=env,
+    def scan(name, expected, source_dependencies=False):
+        options = ["--source-dependencies"] if source_dependencies else []
+        result = subprocess.run([*command, *options, name], cwd=cwd, env=env,
                                 capture_output=True, timeout=15)
         assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
         return json.loads(result.stdout)
@@ -76,6 +191,76 @@ def smoke(lua, extracted, tmp):
     assert not marker.exists()
     assert scan("math", 0)["selected"]["stage"] == "loaded"
     assert scan("absent", 1)["selected"] is None
+
+    safe_marker = cwd / "SOURCE-RAN"
+    (first / "source_safe.lua").write_text(
+        '-- require("commented")\n'
+        'local dependency = require("portable.dep")\n'
+        'local f = assert(io.open("SOURCE-RAN", "w")); f:close(); return true\n'
+    )
+    safe_report = scan("source_safe", 0, source_dependencies=True)
+    assert safe_report["schema_version"] == 2
+    assert safe_report["source_analysis"]["literal_requires"] == [
+        {"module": "portable.dep", "line": 2}
+    ]
+    safe_finding = next(f for f in safe_report["findings"] if f["code"] == "LUA_FILE")
+    assert "compiler accepted" in safe_finding["evidence"].lower()
+    assert not safe_marker.exists(), "portable compile-only check executed source"
+    (first / "source_bad.lua").write_text("local = not valid Lua\n")
+    bad_report = scan("source_bad", 1)
+    bad_finding = next(f for f in bad_report["findings"] if f["code"] == "LUA_FILE")
+    assert "compiler rejects" in bad_finding["evidence"].lower()
+    assert "not valid Lua" not in json.dumps(bad_report)
+
+    portable_script = extracted / "bin/require-lens.py"
+    spec = importlib.util.spec_from_file_location("require_lens_portable", portable_script)
+    portable = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(portable)
+    identity_source = tmp / "identity-source.lua"
+    identity_replacement = tmp / "identity-replacement.lua"
+    identity_source.write_bytes(b"return 1\n")
+    identity_replacement.write_bytes(b"return 2\n")
+    assert identity_source.stat().st_size == identity_replacement.stat().st_size
+    expected_identity = portable.stat_identity(identity_source.stat())
+    original_popen = subprocess.Popen
+
+    def replace_before_compile(*args, **kwargs):
+        os.replace(identity_replacement, identity_source)
+        return original_popen(*args, **kwargs)
+
+    with patch.object(portable.subprocess, "Popen", side_effect=replace_before_compile):
+        changed = portable.compile_source(
+            str(identity_source), identity_source.stat().st_size, expected_identity,
+            str(lua), extracted / "share/require-lens/compile-probe.lua", diagnostic_env)
+    assert changed == ("changed", ""), "portable source check missed a same-size replacement"
+
+    bytecode_tree = tmp / "bytecode"
+    bytecode_tree.mkdir()
+    bytecode_module = bytecode_tree / "compiled.lua"
+    dump_code = (
+        'local f = assert(io.open(os.getenv("RL_BYTECODE_OUT"), "wb")); '
+        'f:write(string.dump(function() return "portable-bytecode" end)); f:close()'
+    )
+    dump_env = {key: value for key, value in env.items()
+                if not key.upper().startswith(("LUA_INIT", "LUA_PATH", "LUA_CPATH"))}
+    dump_env["RL_BYTECODE_OUT"] = str(bytecode_module)
+    subprocess.run([str(lua), "-e", dump_code], cwd=cwd,
+                   env=dump_env, check=True, timeout=15)
+    bytecode_env = dict(env)
+    bytecode_env["LUA_PATH"] = str(bytecode_tree / "?.lua")
+    actual = subprocess.run(
+        [str(lua), "-e", 'assert(require("compiled") == "portable-bytecode")'],
+        cwd=cwd, env=bytecode_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=15, check=False)
+    assert actual.returncode == 0, actual.stderr.decode(errors="replace")
+    proc = subprocess.run([*command, "compiled"], cwd=cwd, env=bytecode_env,
+                          capture_output=True, timeout=15)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    bytecode_report = json.loads(proc.stdout)
+    bytecode_finding = next(f for f in bytecode_report["findings"]
+                            if f["code"] == "LUA_FILE")
+    assert "bytecode header" in bytecode_finding["evidence"].lower()
+    assert "remaining chunk was not validated" in bytecode_finding["evidence"]
     shutil.copyfile(lua, cwd / "native.dll")
     code = 3 if sys.platform == "linux" else 1
     report = scan("native", code)
@@ -152,7 +337,7 @@ def smoke(lua, extracted, tmp):
     if not WINDOWS:
         os.mkfifo(cwd / "fifo.dll")
         assert scan("fifo", 3)["selected"] is None
-    print("Portable archive passed real require, shadowing, init, miss and native checks.")
+    print("Portable archive passed require, shadowing, init, source, bytecode, and native checks.")
 
 
 def pack(output, bundle=None):
@@ -163,12 +348,22 @@ def pack(output, bundle=None):
     files = {
         "bin/require-lens.py": ROOT / "bin/require-lens.py",
         "share/require-lens/require-lens.lua": bundle or ROOT / "build/require-lens.lua",
-        "examples/ci/check-module.sh": ROOT / "examples/ci/check-module.sh",
+        "share/require-lens/diagnostics.lua": ROOT / "src/diagnostics.lua",
+        "share/require-lens/compile-probe.lua": ROOT / "src/compile-probe.lua",
+        "share/require-lens/source-deps.lua": ROOT / "src/source_deps.lua",
     }
+    examples = ROOT / "examples"
+    for path in sorted(examples.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"symbolic link in portable package source: {path}")
+        if path.is_file():
+            files[f"examples/{path.relative_to(examples).as_posix()}"] = path
     for filename in ("VERSION", "LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "CHANGELOG.md"):
         files[filename] = ROOT / filename
-    for path in (ROOT / "docs").glob("*.md"):
-        files[f"docs/{path.name}"] = path
+    docs = ROOT / "docs"
+    for path in sorted(docs.rglob("*")):
+        if path.is_file():
+            files[f"docs/{path.relative_to(docs).as_posix()}"] = path
     with zipfile.ZipFile(archive, "w") as out:
         for filename, path in sorted(files.items()):
             entry = zipfile.ZipInfo(f"{name}/{filename}")
@@ -180,13 +375,23 @@ def pack(output, bundle=None):
 
 
 def build_bundle(lua, target):
-    subprocess.run([str(lua), "-E", "tools/bundle.lua", "src", str(target),
-                    (ROOT / "VERSION").read_text().strip()], cwd=ROOT, check=True)
+    clean_env = {key: value for key, value in os.environ.items()
+                 if not key.upper().startswith("LUA_INIT")}
+    version = subprocess.check_output([str(lua), "-e", "print(_VERSION)"],
+                                      cwd=ROOT, env=clean_env, text=True).strip()
+    command = [str(lua)]
+    if version != "Lua 5.1":
+        command.append("-E")
+    command.extend(["tools/bundle.lua", "src", str(target),
+                    (ROOT / "VERSION").read_text().strip()])
+    subprocess.run(command, cwd=ROOT, env=clean_env, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("pack", "pack-ci", "5.3.6", "5.4.8", "5.5.1"))
+    parser.add_argument("operation", choices=(
+        "pack", "pack-ci", "5.1.5", "5.2.4", "5.3.6", "5.4.8", "5.5.1"
+    ))
     parser.add_argument("lua", nargs="?", type=Path)
     parser.add_argument("--archive-dir", type=Path)
     args = parser.parse_args()

@@ -3,6 +3,7 @@
 -- derived from the property name, so failures are reproducible.
 
 local M = {}
+local unpack_values = table.unpack or unpack
 
 local function seed_from(text)
   local seed = 1471
@@ -110,7 +111,7 @@ end
 function M.check(name, generators, iterations, check_fn)
   local rng = new_rng(seed_from(name))
   local function run(values)
-    return pcall(check_fn, table.unpack(values, 1, values.n))
+    return pcall(check_fn, unpack_values(values, 1, values.n))
   end
   local function fail(values, err)
     local rendered = {}
@@ -136,7 +137,7 @@ function M.check(name, generators, iterations, check_fn)
         for i, generator in ipairs(generators) do
           local candidates = generator.shrink and generator.shrink(values[i]) or {}
           for _, candidate in ipairs(candidates) do
-            local trial = { n = values.n, table.unpack(values, 1, values.n) }
+            local trial = { n = values.n, unpack_values(values, 1, values.n) }
             trial[i] = candidate
             local shrink_ok = run(trial)
             if not shrink_ok then

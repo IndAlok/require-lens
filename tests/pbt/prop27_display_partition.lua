@@ -36,7 +36,10 @@ return {
     pbt.check("prop27", { pieces }, 200, function(value)
       local rendered = util.to_display(value)
       assert(util.is_valid_utf8(rendered), "display output is not valid UTF-8")
-      assert(not rendered:find("[\0-\31\127]"), "raw control byte leaked")
+      for byte_index = 1, #rendered do
+        local byte = rendered:byte(byte_index)
+        assert(byte > 31 and byte ~= 127, "raw control byte leaked")
+      end
 
       local rebuilt = {}
       local i = 1

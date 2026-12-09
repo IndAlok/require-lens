@@ -7,29 +7,32 @@ local function shim_error(message)
   os.exit(2)
 end
 
-if _VERSION ~= "Lua 5.3" and _VERSION ~= "Lua 5.4" and _VERSION ~= "Lua 5.5" then
+if _VERSION ~= "Lua 5.1" and _VERSION ~= "Lua 5.2" and _VERSION ~= "Lua 5.3"
+  and _VERSION ~= "Lua 5.4" and _VERSION ~= "Lua 5.5" then
   shim_error("unsupported runtime " .. tostring(_VERSION)
-    .. "; Require Lens supports stock Lua 5.3, 5.4 and 5.5")
-end
-if type(_G) == "table" and type(_G.jit) == "table" then
-  shim_error("LuaJIT is outside the supported runtimes; "
-    .. "--lua must name a standalone PUC Lua 5.3, 5.4 or 5.5 binary")
-end
-if math.maxinteger ~= 9223372036854775807 then
-  shim_error("a 64-bit-integer build is required; this interpreter reports "
-    .. tostring(math.maxinteger))
+    .. "; Require Lens supports PUC Lua 5.1-5.5 and LuaJIT 2.1")
 end
 if type(arg) ~= "table" then
-  shim_error("--lua must name a standalone PUC Lua interpreter (no arg table)")
+  shim_error("--lua must name a standalone Lua interpreter (no arg table)")
 end
-if type(package) ~= "table"
-  or type(package.path) ~= "string"
-  or type(package.cpath) ~= "string"
-  or type(package.config) ~= "string"
-  or type(package.loaded) ~= "table"
-  or type(package.preload) ~= "table"
-  or type(package.searchers) ~= "table" then
-  shim_error("--lua must name a standalone PUC Lua interpreter "
+local global_table = type(_G) == "table" and _G or {}
+local jit_info = rawget(global_table, "jit")
+if type(jit_info) == "table" then
+  local jit_version = rawget(jit_info, "version")
+  if type(jit_version) ~= "string" or not jit_version:match("^LuaJIT 2%.1") then
+    shim_error("unsupported JIT runtime; supported runtimes include LuaJIT 2.1")
+  end
+end
+local package_table = rawget(global_table, "package")
+local searcher_field = _VERSION == "Lua 5.1" and "loaders" or "searchers"
+if type(package_table) ~= "table"
+  or type(rawget(package_table, "path")) ~= "string"
+  or type(rawget(package_table, "cpath")) ~= "string"
+  or type(rawget(package_table, "config")) ~= "string"
+  or type(rawget(package_table, "loaded")) ~= "table"
+  or type(rawget(package_table, "preload")) ~= "table"
+  or type(rawget(package_table, searcher_field)) ~= "table" then
+  shim_error("--lua must name a standalone Lua interpreter "
     .. "(required package state is missing or has the wrong type)")
 end
 

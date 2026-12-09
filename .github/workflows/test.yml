@@ -10,9 +10,73 @@ permissions:
   contents: read
 
 jobs:
+  workflow-lint:
+    name: Workflow, shell, and Python lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install checksum-verified linters
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/require-lens-ci-tools"
+          mkdir -p "$tools"
+          curl --fail --location --silent --show-error \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$tools/actionlint.tar.gz"
+          printf '%s  %s\n' \
+            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 \
+            "$tools/actionlint.tar.gz" | sha256sum --check --status
+          tar -xzf "$tools/actionlint.tar.gz" -C "$tools" actionlint
+          mv "$tools/actionlint" "$tools/actionlint-bin"
+          curl --fail --location --silent --show-error \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz \
+            --output "$tools/shellcheck.tar.xz"
+          printf '%s  %s\n' \
+            28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 \
+            "$tools/shellcheck.tar.xz" | sha256sum --check --status
+          tar -xJf "$tools/shellcheck.tar.xz" -C "$tools"
+          mv "$tools/shellcheck-v0.12.0/shellcheck" "$tools/shellcheck-bin"
+      - name: Lint workflow and source scripts
+        run: |
+          tools="$RUNNER_TEMP/require-lens-ci-tools"
+          "$tools/actionlint-bin" -shellcheck="$tools/shellcheck-bin" .github/workflows/*.yml
+          "$tools/shellcheck-bin" --severity=style bin/require-lens tools/*.sh \
+            examples/ci/check-module.sh examples/lpeg/demo.sh
+      - name: Compile-check Python files and test the archive extractor
+        run: |
+          python3 -m compileall -q bin tools tests
+          python3 tests/test_portable_ci.py
+          python3 tests/check_doc_links.py
+
+  python-compat:
+    name: Python ${{ matrix.python-version }} portable launcher
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile-check and test archive extraction
+        run: |
+          python -m compileall -q bin tools tests
+          python tests/test_portable_ci.py
+      - name: Build and test the portable archive
+        run: python tools/portable-ci.py 5.4.8
+
   portable-archive:
     name: Build portable archive once
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,16 +88,14 @@ jobs:
           path: dist/require-lens-*-portable.zip
           if-no-files-found: error
 
-  matrix:
-    name: Lua ${{ matrix.lua }} on Ubuntu x86-64
+  linux-full:
+    name: Full Linux runtime and acceptance matrix
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        lua: ["5.3.6", "5.4.8", "5.5.1"]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/downloads
@@ -42,21 +104,33 @@ jobs:
         run: make bootstrap
       - name: Build bundle and launcher
         run: make build
-      - name: Fast tests
-        run: make test
-      - name: Acceptance suite for this interpreter
-        run: python3 tests/cli/run_acceptance.py --version ${{ matrix.lua }} --suite all
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Full unit, property, CLI, and runtime matrix
+        run: make test-matrix
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          name: test-results-${{ matrix.lua }}
+          python-version: "3.13"
+      - name: Install pinned JSON Schema validator
+        run: >-
+          python -m pip install --disable-pip-version-check --require-hashes
+          --only-binary=:all: -r tests/schema-requirements.txt
+      - name: Validate report schema against real CLI output
+        run: python tests/test_report_schema.py --lua .deps/lua-5.4.8/bin/lua
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: test-results-linux-full
           path: build/test-results/
+          if-no-files-found: warn
 
   release:
     name: Release archive and cold install
-    needs: [matrix, portable]
+    needs: [workflow-lint, python-compat, linux-full, portable]
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/downloads
@@ -86,8 +160,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
-        lua: ["5.3.6", "5.4.8", "5.5.1"]
+        include:
+          - runner: ubuntu-24.04
+            lua: "5.1.5"
+          - runner: ubuntu-24.04
+            lua: "5.2.4"
+          - runner: ubuntu-24.04
+            lua: "5.3.6"
+          - runner: ubuntu-24.04
+            lua: "5.4.8"
+          - runner: ubuntu-24.04
+            lua: "5.5.1"
+          - runner: ubuntu-24.04-arm
+            lua: "5.5.1"
+          - runner: macos-15
+            lua: "5.1.5"
+          - runner: macos-15
+            lua: "5.5.1"
+          - runner: macos-15-intel
+            lua: "5.5.1"
+          - runner: windows-2025
+            lua: "5.1.5"
+          - runner: windows-2025
+            lua: "5.5.1"
+          - runner: windows-11-arm
+            lua: "5.5.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

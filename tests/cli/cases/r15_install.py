@@ -50,6 +50,20 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert proc.returncode == 0, proc.stderr.decode()
     assert (prefix / "bin/require-lens").is_file()
     assert (prefix / "share/require-lens/require-lens.lua").is_file()
+    assert (prefix / "share/require-lens/diagnostics.lua").is_file()
+    assert (prefix / "share/require-lens/compile-probe.lua").is_file()
+    assert (prefix / "share/require-lens/source-deps.lua").is_file()
+    installed_adapter = (prefix / "share/doc/require-lens/examples/adapters/"
+                         "fennel_cache.lua")
+    assert installed_adapter.is_file()
+    installed_schema = (prefix / "share/doc/require-lens/docs/schemas/"
+                        "require-lens-report-v1.schema.json")
+    installed_schema_v2 = (prefix / "share/doc/require-lens/docs/schemas/"
+                           "require-lens-report-v2.schema.json")
+    assert installed_schema.is_file()
+    assert installed_schema_v2.is_file()
+    assert ((prefix / "share/require-lens/diagnostics.lua").read_bytes()
+            == (REPO / "src/diagnostics.lua").read_bytes())
     assert (prefix / "share/require-lens/install-manifest.txt").is_file()
 
     outside = tmp / "outside cwd"
@@ -76,14 +90,19 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert decoy.exists() and foreign.read_text() == "existing file\n"
     assert not (prefix / "bin/require-lens").exists()
     assert not (prefix / "share/require-lens/require-lens.lua").exists()
+    assert not (prefix / "share/require-lens/diagnostics.lua").exists()
+    assert not (prefix / "share/require-lens/compile-probe.lua").exists()
+    assert not (prefix / "share/require-lens/source-deps.lua").exists()
+    assert not installed_adapter.exists()
+    assert not installed_schema.exists()
+    assert not installed_schema_v2.exists()
     subcases.append({"id": "R15.source", "status": "pass",
                      "detail": "source install, independence, uninstall"})
 
     dist = REPO / "dist"
     release_name = "require-lens-" + (REPO / "VERSION").read_text().strip()
-    if not (dist / f"{release_name}.tar.gz").exists():
-        proc = make("dist", cwd=REPO)
-        assert proc.returncode == 0, proc.stderr.decode()
+    proc = make("dist", cwd=REPO)
+    assert proc.returncode == 0, proc.stderr.decode()
     with tarfile.open(dist / f"{release_name}.tar.gz") as archive:
         archive.extractall(tmp / "unpacked")
     release_dir = tmp / "unpacked" / release_name
@@ -94,6 +113,16 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert proc.returncode == 0, proc.stderr.decode()
 
     assert (release_dir / "examples/ci/check-module.sh").is_file()
+    assert (release_dir / "examples/adapters/fennel_cache.lua").is_file()
+    assert (release_dir / "examples/fennel/cache_searcher.lua").is_file()
+    assert (release_dir / "docs/schemas/require-lens-report-v1.schema.json").is_file()
+    assert (release_dir / "docs/schemas/require-lens-report-v2.schema.json").is_file()
+    assert (release_dir / "share/require-lens/diagnostics.lua").is_file()
+    assert (release_dir / "share/require-lens/compile-probe.lua").is_file()
+    assert (release_dir / "share/require-lens/source-deps.lua").is_file()
+    assert ((release_dir / "share/require-lens/diagnostics.lua").read_bytes()
+            == (REPO / "src/diagnostics.lua").read_bytes())
     assert (tar_prefix / "share/doc/require-lens/examples/ci/check-module.sh").is_file()
+    assert (tar_prefix / "share/doc/require-lens/examples/adapters/fennel_cache.lua").is_file()
     subcases.append({"id": "R15.tarball", "status": "pass",
                      "detail": "tarball install and CI example"})

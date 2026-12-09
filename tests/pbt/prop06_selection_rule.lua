@@ -33,7 +33,7 @@ local function reference(sequence)
   for i, state in ipairs(sequence) do
     if state == "readable" then
       if winner ~= nil then
-        result[i] = "shadowed"
+        result[i] = result[winner] == "provisional" and "possible" or "shadowed"
       elseif blocked then
         result[i] = "provisional"
         winner = i

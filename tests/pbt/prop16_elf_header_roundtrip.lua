@@ -13,9 +13,13 @@ local tuple_gen = {
 }
 
 local function make_header(class, enc, ident_version, e_type, machine)
-  local endian = enc == 1 and "<" or ">"
+  local function u16(value)
+    local low, high = value % 256, math.floor(value / 256)
+    if enc == 1 then return string.char(low, high) end
+    return string.char(high, low)
+  end
   return "\127ELF" .. string.char(class, enc, ident_version, 0) .. string.rep("\0", 8)
-    .. string.pack(endian .. "I2I2", e_type, machine)
+    .. u16(e_type) .. u16(machine)
 end
 
 return {

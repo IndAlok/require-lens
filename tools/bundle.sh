@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
 version=$(cat VERSION)
 lua_bin=${LUA:-}
@@ -16,6 +16,8 @@ if [[ -z "$lua_bin" ]]; then
 fi
 mkdir -p build/bin
 "$lua_bin" tools/bundle.lua src build/require-lens.lua "$version"
+cp src/compile-probe.lua build/compile-probe.lua
+cp src/source_deps.lua build/source-deps.lua
 cp bin/require-lens build/bin/require-lens
 chmod 0755 build/bin/require-lens
 printf 'built bundle: build/require-lens.lua\n'

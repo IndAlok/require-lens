@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable Require Lens launcher for Python 3.9+ and a trusted stock Lua."""
+"""Portable Require Lens launcher for Python 3.9+ and a trusted Lua runtime."""
 
 import argparse
 import errno
@@ -19,6 +19,9 @@ MACH_MAGIC = {
 }
 FAT_MAGIC = {b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
              b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
+SOURCE_LIMIT = 1024 * 1024
+SOURCE_TIMEOUT = 5
+SOURCE_RESULT_LIMIT = 16384
 
 
 def open_regular(path):
@@ -186,10 +189,99 @@ def classify(path):
         return "unknown", "special file was skipped."
     # O_NONBLOCK avoids waiting on a FIFO substituted after stat on POSIX.
     with open_regular(path) as candidate:
-        return "regular", str(os.fstat(candidate.fileno()).st_size)
+        info = os.fstat(candidate.fileno())
+        return "regular", f"{info.st_size}|{stat_identity(info)}"
 
 
-def respond(op, raw, interpreter):
+def stat_identity(info):
+    return ":".join(str(value) for value in (
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    ))
+
+
+def compile_source(path, expected_size, expected_identity, lua, probe_path, base_env,
+                  include_dependencies=False):
+    if not isinstance(expected_size, int) or expected_size < 0:
+        return "unknown", "invalid source size"
+    if expected_size > SOURCE_LIMIT:
+        return "limit", ""
+    if not isinstance(expected_identity, str) or not re.fullmatch(r"[-0-9:]{1,128}", expected_identity):
+        return "unknown", "candidate file identity is unavailable"
+    if not probe_path.is_file():
+        return "unknown", "compile-only helper is unavailable"
+    try:
+        with open_regular(path) as candidate:
+            before = os.fstat(candidate.fileno())
+            if before.st_size != expected_size or stat_identity(before) != expected_identity:
+                return "changed", ""
+            data = candidate.read(SOURCE_LIMIT + 1)
+            during = os.fstat(candidate.fileno())
+        if stat_identity(during) != expected_identity:
+            return "changed", ""
+        if len(data) != expected_size:
+            return "changed", ""
+    except OSError as exc:
+        return "unknown", f"source file could not be read (error {exc.errno})"
+
+    env = base_env.copy()
+    for name in tuple(env):
+        if re.fullmatch(r"LUA_INIT(?:_5_[0-9])?", name) \
+                or name == "REQUIRE_LENS_SOURCE_DEPENDENCIES":
+            del env[name]
+    env["REQUIRE_LENS_SOURCE_SIZE"] = str(expected_size)
+    if include_dependencies:
+        env["REQUIRE_LENS_SOURCE_DEPENDENCIES"] = "1"
+    try:
+        with subprocess.Popen([str(lua), "--", str(probe_path)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=env) as child:
+            try:
+                output, _ = child.communicate(data, timeout=SOURCE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                return "unknown", "compile-only check exceeded its time limit"
+        if child.returncode != 0 or len(output) > SOURCE_RESULT_LIMIT:
+            return "unknown", "compile-only process returned an invalid result"
+    except OSError:
+        return "unknown", "target interpreter could not start the compile-only check"
+
+    try:
+        response = output.decode("ascii").rstrip("\n")
+    except UnicodeError:
+        return "unknown", "compile-only process returned non-ASCII output"
+    if response == "OK":
+        result = ("ok", "")
+    elif response == "OK-DEPS-ERROR":
+        result = ("deps-error", "")
+    elif response.startswith("OK-DEPS "):
+        result = ("deps", response[8:])
+    elif response == "LIMIT":
+        result = ("limit", "")
+    elif response == "SYNTAX":
+        result = ("syntax", "")
+    else:
+        match = re.fullmatch(r"SYNTAX ([0-9]{1,9})", response)
+        if match:
+            result = ("syntax", match.group(1))
+        elif response == "UNKNOWN file-changed":
+            result = ("changed", "")
+        elif response.startswith("UNKNOWN "):
+            result = ("unknown", response[8:64])
+        else:
+            return "unknown", "compile-only process returned an invalid result"
+
+    try:
+        current = os.stat(path)
+        if not stat.S_ISREG(current.st_mode) or stat_identity(current) != expected_identity:
+            return "changed", ""
+    except OSError:
+        return "changed", ""
+    return result
+
+
+def respond(op, raw, interpreter, lua, probe_path, base_env,
+            expected_size=None, expected_identity=None, include_dependencies=False):
     try:
         path = raw.decode("mbcs") if os.name == "nt" else os.fsdecode(raw)
         if os.name == "nt":
@@ -198,6 +290,13 @@ def respond(op, raw, interpreter):
                 return "unknown", "Windows device and UNC paths are outside portable inspection."
         if op == b"stat":
             return classify(path)
+        if op == b"prefix":
+            with open_regular(path) as candidate:
+                data = candidate.read(64)
+            return "prefix", data.hex()
+        if op == b"compile":
+            return compile_source(path, expected_size, expected_identity,
+                                 lua, probe_path, base_env, include_dependencies)
         if op == b"native":
             return inspect_native(path, interpreter)
         return "unknown", "unrecognized inspection request."
@@ -209,7 +308,7 @@ def respond(op, raw, interpreter):
         return "unknown", "path cannot be represented in the Windows ANSI code page."
 
 
-def run(lua, bundle, output_format, module):
+def run(lua, bundle, output_format, module, redact=False, source_dependencies=False):
     env = os.environ.copy()
     suppressed = []
     for name in sorted(env):
@@ -218,7 +317,13 @@ def run(lua, bundle, output_format, module):
             del env[name]
     command = [str(lua), "--", str(bundle), "--rl-portable",
                "--rl-suppressed=" + ",".join(suppressed),
-               "--lua", str(lua), "--format", output_format, "--", module]
+               "--lua", str(lua), "--format", output_format]
+    if redact:
+        command.append("--redact")
+    if source_dependencies:
+        command.append("--source-dependencies")
+    command.extend(["--", module])
+    probe_path = bundle.parent / "compile-probe.lua"
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child:
         try:
@@ -230,9 +335,37 @@ def run(lua, bundle, output_format, module):
                 if not line.startswith(b"RL "):
                     sys.stdout.buffer.write(line.replace(b"\r\n", b"\n"))
                     continue
-                _, operation, encoded = line.rstrip(b"\r\n").split(b" ", 2)
-                status, detail = respond(operation, bytes.fromhex(encoded.decode("ascii")), interpreter)
-                child.stdin.write(f"{status} {detail}\n".encode("ascii"))
+                if len(line) > 16384:
+                    raise ValueError("portable protocol request exceeded the line limit")
+                fields = line.rstrip(b"\r\n").split(b" ", 3)
+                if len(fields) not in (3, 4) or fields[0] != b"RL":
+                    raise ValueError("malformed portable protocol request")
+                _, operation, encoded = fields[:3]
+                expected_size = None
+                expected_identity = None
+                include_dependencies = False
+                if operation == b"compile":
+                    match = (re.fullmatch(rb"([0-9]{1,10})\|([-0-9:]{1,128})\|([01])", fields[3])
+                             if len(fields) == 4 else None)
+                    if match is None:
+                        child.stdin.write(b"unknown malformed-size\n")
+                        child.stdin.flush()
+                        continue
+                    expected_size = int(match.group(1))
+                    expected_identity = match.group(2).decode("ascii")
+                    include_dependencies = match.group(3) == b"1"
+                elif len(fields) != 3:
+                    child.stdin.write(b"unknown unexpected-argument\n")
+                    child.stdin.flush()
+                    continue
+                raw_path = bytes.fromhex(encoded.decode("ascii"))
+                status, detail = respond(operation, raw_path, interpreter, lua,
+                                         probe_path, env, expected_size, expected_identity,
+                                         include_dependencies)
+                response = f"{status} {detail}\n".encode("ascii")
+                if len(response) > 16384:
+                    response = b"unknown response-too-large\n"
+                child.stdin.write(response)
                 child.stdin.flush()
             return child.wait()
         finally:
@@ -244,13 +377,17 @@ def main():
     root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
         prog="require-lens",
-        description="Inspect module resolution in a trusted standalone PUC Lua process.",
+        description="Inspect module resolution in a trusted standalone Lua process.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version",
                         version="require-lens " + (root / "VERSION").read_text().strip())
     parser.add_argument("--lua", type=Path, required=True)
     parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("--redact", action="store_true",
+                        help="redact paths and recognized secret values before rendering")
+    parser.add_argument("--source-dependencies", action="store_true",
+                        help="list literal require calls in the selected source file")
     parser.add_argument("module")
     args = parser.parse_args()
     if not args.lua.is_absolute() or not args.lua.is_file():
@@ -263,7 +400,8 @@ def main():
     if not bundle.is_file():
         parser.error("bundle missing; build it with tools/bundle.lua or use a release archive")
     try:
-        return run(args.lua, bundle, args.format, args.module)
+        return run(args.lua, bundle, args.format, args.module, args.redact,
+                   args.source_dependencies)
     except (OSError, ValueError) as exc:
         parser.error(f"could not run diagnosis: {exc}")
 

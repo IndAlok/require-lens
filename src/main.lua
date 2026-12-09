@@ -2,6 +2,7 @@
 -- before the single report write; usage/runtime/tool failures use exit 2.
 
 local util = require("util")
+local runtime_caps = require("runtime")
 local platform = require("platform")
 local portable = require("portable")
 local resolver = require("resolver")
@@ -31,13 +32,15 @@ function M.usage()
     "Explain how a fresh stock Lua process would resolve one module.",
     "",
     "Options:",
-    "  --lua PATH       Trusted standalone PUC Lua 5.3/5.4/5.5 interpreter (required)",
+    "  --lua PATH       Trusted standalone PUC Lua 5.1-5.5 or LuaJIT 2.1 (required)",
     "  --format FORMAT  text (default) or json",
+    "  --redact        redact paths and recognized secret values before sharing",
+    "  --source-dependencies  list literal require calls in the selected source file",
     "  -h, --help       Show this help and exit 0",
     "      --version    Show the version and exit 0",
     "  --               End options; the next argument is the module name",
     "",
-    "--lua must be a trusted standalone PUC binary on Linux. Never pass an",
+    "--lua must be a trusted standalone Lua binary on Linux. Never pass an",
     "application such as Neovim, an arbitrary wrapper, or a project executable.",
     "V1 describes a fresh CLI process; it does not inspect a running application.",
   }, "\n") .. "\n"
@@ -92,7 +95,8 @@ local function parse_args(raw)
   if help_seen then return { action = "help", internal_suppressed = internal_suppressed } end
   if version_seen then return { action = "version", internal_suppressed = internal_suppressed } end
 
-  local options = { format = "text", lua = nil }
+  local options = { format = "text", lua = nil, redact = false,
+    source_dependencies = false }
   local seen = {}
   local operands = {}
   local i = 1
@@ -101,6 +105,18 @@ local function parse_args(raw)
     local arg = args[i]
     if not options_done and arg == "--" then
       options_done = true
+    elseif not options_done and arg == "--redact" then
+      if seen["--redact"] then
+        util.fail("usage", "option --redact was given more than once")
+      end
+      seen["--redact"] = true
+      options.redact = true
+    elseif not options_done and arg == "--source-dependencies" then
+      if seen["--source-dependencies"] then
+        util.fail("usage", "option --source-dependencies was given more than once")
+      end
+      seen["--source-dependencies"] = true
+      options.source_dependencies = true
     elseif not options_done and (arg == "--lua" or arg == "--format") then
       if seen[arg] then
         util.fail("usage", "option " .. arg .. " was given more than once")
@@ -155,6 +171,8 @@ local function parse_args(raw)
   end
   return {
     action = "diagnose", lua = options.lua, format = options.format,
+    redact = options.redact,
+    source_dependencies = options.source_dependencies,
     module = operands[1], internal_suppressed = internal_suppressed,
   }
 end
@@ -214,24 +232,49 @@ function M.run(raw_args, env, io_tables, version)
     init_suppressed = clean
   end
 
-  local path_value, cpath_value = package.path, package.cpath
-  local config_value = package.config
-  local loaded_value, preload_value = package.loaded, package.preload
-  if type(package.searchers) ~= "table" then
-    util.fail("runtime", "--lua must name a standalone PUC Lua interpreter "
-      .. "(package.searchers is not a table)")
+  local global_table = type(_G) == "table" and _G or {}
+  local profile, profile_err = runtime_caps.detect(_VERSION, rawget(global_table, "jit"), math)
+  if profile == nil then
+    util.fail("runtime", profile_err)
+  end
+  local string_table = rawget(global_table, "string")
+  local dump = type(string_table) == "table" and rawget(string_table, "dump") or nil
+  local bytecode_reference = nil
+  if type(dump) == "function" then
+    local dump_ok, dumped = pcall(dump, function() return true end)
+    if dump_ok and type(dumped) == "string" then bytecode_reference = dumped end
+  end
+  local package_table = rawget(global_table, "package")
+  local path_value = rawget(package_table, "path")
+  local cpath_value = rawget(package_table, "cpath")
+  local config_value = rawget(package_table, "config")
+  local loaded_value = rawget(package_table, "loaded")
+  local preload_value = rawget(package_table, "preload")
+  local searchers = rawget(package_table, profile.searchers_field)
+  if type(searchers) ~= "table" then
+    util.fail("runtime", "--lua must name a supported standalone Lua interpreter "
+      .. "(package." .. profile.searchers_field .. " is not a table)")
   end
   local searchers_ok = true
-  for index = 1, 4 do
-    local searcher = package.searchers[index]
+  for index = 1, profile.stock_searcher_count do
+    local searcher = rawget(searchers, index)
     if type(searcher) ~= "function" then
       searchers_ok = false
     else
-      local info = debug.getinfo(searcher, "S")
+      local debug_table = rawget(global_table, "debug")
+      local getinfo = type(debug_table) == "table" and rawget(debug_table, "getinfo") or nil
+      local info = type(getinfo) == "function" and getinfo(searcher, "S") or nil
       if info == nil or info.what ~= "C" then searchers_ok = false end
     end
   end
-  if package.searchers[5] ~= nil then searchers_ok = false end
+  if rawget(searchers, profile.stock_searcher_count + 1) ~= nil then searchers_ok = false end
+  local ffi_available = nil
+  if profile.family == "LuaJIT" then
+    ffi_available = (type(loaded_value) == "table" and rawget(loaded_value, "ffi") ~= nil
+      and rawget(loaded_value, "ffi") ~= false)
+      or (type(preload_value) == "table"
+        and type(rawget(preload_value, "ffi")) == "function")
+  end
 
   local config, config_err = resolver.parse_config(config_value)
   if config == nil then
@@ -245,6 +288,7 @@ function M.run(raw_args, env, io_tables, version)
   local ctx = {
     name = parsed.module,
     version = _VERSION,
+    profile = profile,
     executable = parsed.lua,
     path = path_value,
     cpath = cpath_value,
@@ -254,6 +298,7 @@ function M.run(raw_args, env, io_tables, version)
     searchers_ok = searchers_ok,
     template_budget = platform.BUDGET.templates_per_stage,
     path_budget = platform.BUDGET.candidate_path_bytes,
+    source_dependencies = parsed.source_dependencies,
   }
   ctx.name_path = resolver.to_path(ctx.name, config.dirsep)
   ctx.is_dotted = ctx.name:find(".", 1, true) ~= nil
@@ -263,8 +308,14 @@ function M.run(raw_args, env, io_tables, version)
   if portable_mode then
     adapter = portable.new()
   else
+    local bundle_path = rawget(raw_args, 0)
+    local source_probe_path = nil
+    if type(bundle_path) == "string" and bundle_path ~= "" then
+      local directory = bundle_path:match("^(.*[/])") or "./"
+      source_probe_path = directory .. "compile-probe.lua"
+    end
     adapter = platform.new({ getenv = env, open = io_tables.open or io.open,
-      popen = io_tables.popen or io.popen })
+      popen = io_tables.popen or io.popen, source_probe_path = source_probe_path })
     local tools_ok, tool_err = adapter:probe_tools()
     if not tools_ok then
       if tool_err.popen then
@@ -302,11 +353,19 @@ function M.run(raw_args, env, io_tables, version)
   local runtime = {
     executable = parsed.lua,
     version = _VERSION,
+    runtime_name = profile.runtime_name or _VERSION,
+    family = profile.family,
+    implementation = profile.implementation,
+    minor = profile.minor,
+    integer_representation = profile.integer_representation,
+    searchers_field = profile.searchers_field,
     init_suppressed = init_suppressed,
     self_id = self_id,
     identity_limit = identity_limit,
     non_x86_limit = self_machine_limit(self_id),
     init_hook_limit = init_hook_limit,
+    bytecode_reference = bytecode_reference,
+    ffi_available = ffi_available,
   }
 
   local resolution = resolver.resolve(ctx, adapter)
@@ -314,6 +373,14 @@ function M.run(raw_args, env, io_tables, version)
     util.fail("tool", "required inspection operation failed: " .. tostring(resolution.fatal))
   end
   local report = rules.diagnose(ctx, resolution, adapter, runtime)
+  if parsed.redact then
+    local redacted, redact_err = render.redact(report, {
+      home = env("HOME"), userprofile = env("USERPROFILE"),
+      cwd = env("PWD"), interpreter = parsed.lua,
+    })
+    if redacted == nil then util.fail("tool", redact_err) end
+    report = redacted
+  end
   local output = parsed.format == "json" and render.json(report) or render.text(report)
   io_tables.stdout:write(output)
   if report.outcome == "located" then return 0 end

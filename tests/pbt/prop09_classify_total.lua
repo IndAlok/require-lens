@@ -8,14 +8,10 @@ local stat_kinds = {
   { mode = "21b6", kind = "chardev" },
   { mode = "61b6", kind = "blockdev" },
 }
-local open_outcomes = {
-  { name = "success", err = nil },
-  { name = "permission", err = "fixture: Permission denied" },
-  { name = "absent", err = "fixture: No such file or directory" },
-  { name = "notdir", err = "fixture: Not a directory" },
-  { name = "loop", err = "fixture: Too many levels of symbolic links" },
-  { name = "toolong", err = "fixture: File name too long" },
-  { name = "other", err = "fixture: Input/output error" },
+local access_outcomes = {
+  { name = "success", output = "readable\n" },
+  { name = "permission", output = "unreadable\n" },
+  { name = "other", output = "unexpected\n" },
 }
 
 local function pipe_for(output, ok, how, code)
@@ -25,22 +21,21 @@ local function pipe_for(output, ok, how, code)
   }
 end
 
-local function run_case(stat_kind, stat_ok, open_outcome)
+local function run_case(stat_kind, stat_ok, access_outcome)
   local open_calls = 0
   local adapter = platform.new({
-    popen = function()
-      if stat_ok then
+    popen = function(command)
+      if command:find("test -r", 1, true) then
+        return pipe_for(access_outcome.output, true, "exit", 0)
+      elseif stat_ok then
         return pipe_for(stat_kind.mode .. " 123\n", true, "exit", 0)
       end
-      return pipe_for("stat: cannot statx 'fixture': " .. (open_outcome.err or "Input/output error") .. "\n",
+      return pipe_for("stat: cannot statx 'fixture': Permission denied\n",
         false, "exit", 1)
     end,
     open = function()
       open_calls = open_calls + 1
-      if open_outcome.err == nil then
-        return { close = function() end }
-      end
-      return nil, open_outcome.err
+      return nil, "unexpected direct open"
     end,
   })
   adapter.probed = true
@@ -48,7 +43,7 @@ local function run_case(stat_kind, stat_ok, open_outcome)
   return adapter:classify("fixture"), open_calls
 end
 
-local function expected_special(stat_kind, open_outcome)
+local function expected_special(stat_kind, access_outcome)
   if stat_kind.kind == "fifo" or stat_kind.kind == "socket"
     or stat_kind.kind == "chardev" or stat_kind.kind == "blockdev" then
     return stat_kind.kind, true, 0
@@ -56,25 +51,18 @@ local function expected_special(stat_kind, open_outcome)
   if stat_kind.kind ~= "regular" and stat_kind.kind ~= "dir" then
     return "uninspected", true, 0
   end
-  if open_outcome.err == nil then
-    return stat_kind.kind, false, 1
-  end
-  if open_outcome.name == "permission" then
-    return "unreadable", true, 1
-  end
-  if open_outcome.name == "other" then
-    return "uninspected", true, 1
-  end
-  return "uninspected", true, 1 -- changed between stat and open
+  if access_outcome.name == "success" then return stat_kind.kind, false, 0 end
+  if access_outcome.name == "permission" then return "unreadable", true, 0 end
+  return "uninspected", true, 0
 end
 
 return {
   name = "property 09: candidate classification is total",
   run = function(pbt)
-    pbt.check("prop09", { pbt.int(1, #stat_kinds), pbt.int(1, #open_outcomes) }, 100,
-      function(stat_index, open_index)
+    pbt.check("prop09", { pbt.int(1, #stat_kinds), pbt.int(1, #access_outcomes) }, 100,
+      function(stat_index, access_index)
         local stat_kind = stat_kinds[stat_index]
-        local outcome = open_outcomes[open_index]
+        local outcome = access_outcomes[access_index]
         local class, open_calls = run_case(stat_kind, true, outcome)
         local expected_kind, expected_blocks, expected_opens = expected_special(stat_kind, outcome)
         assert(class.kind == expected_kind,
@@ -84,7 +72,7 @@ return {
       end)
 
     for _, stat_kind in ipairs(stat_kinds) do
-      for _, outcome in ipairs(open_outcomes) do
+      for _, outcome in ipairs(access_outcomes) do
         local class, open_calls = run_case(stat_kind, true, outcome)
         local expected_kind, expected_blocks, expected_opens =
           expected_special(stat_kind, outcome)
@@ -92,18 +80,11 @@ return {
           and open_calls == expected_opens, "exhaustive stat-success case")
       end
     end
-    for _, outcome in ipairs(open_outcomes) do
+    for _, outcome in ipairs(access_outcomes) do
       local class, opens = run_case(stat_kinds[1], false, outcome)
       assert(opens == 0, "stat failure must never trigger an open")
-      if outcome.err == nil then
-        assert(class.kind == "uninspected" and class.blocks, "unclassified stat failure")
-      elseif outcome.name == "permission" then
-        assert(class.kind == "unreadable" and class.blocks, "stat failure with EACCES")
-      elseif outcome.name == "other" then
-        assert(class.kind == "uninspected" and class.blocks, "stat failure with other error")
-      else
-        assert(class.kind == "missing" and not class.blocks, "stat failure with absent path")
-      end
+      assert(class.kind == "unreadable" and class.blocks,
+        "stat permission error should be reported as unreadable")
     end
   end,
 }

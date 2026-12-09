@@ -3,7 +3,7 @@
 # prefix with spaces, run smoke tests through PATH, then uninstall.
 set -euo pipefail
 export LC_ALL=C
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
 version=$(cat VERSION)
 name=require-lens-$version
@@ -36,6 +36,12 @@ run_installed() {
 run_installed
 grep -q '"code": "ALREADY_LOADED"' "$work/out.json"
 grep -q '"outcome": "located"' "$work/out.json"
+[[ -s "$prefix/share/require-lens/diagnostics.lua" ]]
+[[ -s "$prefix/share/require-lens/compile-probe.lua" ]]
+[[ -s "$prefix/share/require-lens/source-deps.lua" ]]
+[[ -s "$prefix/share/doc/require-lens/examples/adapters/fennel_cache.lua" ]]
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v1.schema.json" ]]
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v2.schema.json" ]]
 
 # Run acceptance cases through the installed launcher from a different cwd.
 (
@@ -51,4 +57,7 @@ make -C "$release_dir" uninstall PREFIX="$prefix" >/dev/null
 [[ -f "$prefix/keep-me.txt" ]]
 [[ ! -e "$prefix/bin/require-lens" ]]
 [[ ! -e "$prefix/share/require-lens/require-lens.lua" ]]
+[[ ! -e "$prefix/share/doc/require-lens/examples/adapters/fennel_cache.lua" ]]
+[[ ! -e "$prefix/share/require-lens/compile-probe.lua" ]]
+[[ ! -e "$prefix/share/require-lens/source-deps.lua" ]]
 printf 'verify-release: PASS\n'

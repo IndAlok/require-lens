@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/IndAlok/require-lens/blob/main/docs/schemas/require-lens-report-v1.schema.json",
+  "title": "Require Lens report v1",
+  "description": "Static module-resolution report emitted by Require Lens schema version 1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "module",
+    "runtime",
+    "outcome",
+    "selected",
+    "candidates",
+    "findings",
+    "limits"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "redacted": { "const": true },
+    "module": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "executable",
+        "version",
+        "runtime_name",
+        "family",
+        "implementation",
+        "integer_representation",
+        "searchers_field",
+        "model",
+        "init_suppressed"
+      ],
+      "properties": {
+        "executable": { "type": "string" },
+        "executable_hex": { "$ref": "#/$defs/hexBytes" },
+        "version": { "type": "string" },
+        "runtime_name": { "type": "string" },
+        "family": { "type": "string" },
+        "implementation": { "type": "string" },
+        "integer_representation": { "type": "string" },
+        "searchers_field": { "enum": ["loaders", "searchers"] },
+        "model": { "const": "fresh-stock" },
+        "init_suppressed": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "outcome": { "enum": ["located", "blocked", "uncertain"] },
+    "selected": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage"],
+          "properties": {
+            "stage": { "enum": ["loaded", "preload", "lua", "c", "croot"] },
+            "path": { "type": "string" },
+            "path_hex": { "$ref": "#/$defs/hexBytes" }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "stage": { "enum": ["loaded", "preload"] } },
+                "required": ["stage"]
+              },
+              "then": { "not": { "anyOf": [ { "required": ["path"] }, { "required": ["path_hex"] } ] } },
+              "else": { "required": ["path"] }
+            }
+          ]
+        }
+      ]
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "path", "state"],
+        "properties": {
+          "stage": { "enum": ["lua", "c", "croot"] },
+          "path": { "type": "string" },
+          "path_hex": { "$ref": "#/$defs/hexBytes" },
+          "state": {
+            "enum": [
+              "missing",
+              "unreadable",
+              "uninspected",
+              "selected",
+              "shadowed",
+              "possible",
+              "provisional",
+              "entrypoint_unconfirmed",
+              "possible_selection"
+            ]
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "confidence", "evidence", "action"],
+        "properties": {
+          "code": {
+            "enum": [
+              "ALREADY_LOADED",
+              "PRELOADED",
+              "LUA_FILE",
+              "C_FILE",
+              "SHADOWED",
+              "NO_MATCH",
+              "DIRECTORY_MATCH",
+              "ELF_MISMATCH",
+              "ENTRY_UNCONFIRMED",
+              "ABI_IMPORT_HINT",
+              "INSPECTION_LIMIT",
+              "NATIVE_MISMATCH"
+            ]
+          },
+          "confidence": { "enum": ["observed", "likely"] },
+          "evidence": { "type": "string" },
+          "action": { "type": "string" }
+        }
+      }
+    },
+    "limits": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "$defs": {
+    "hexBytes": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^(?:[0-9a-f]{2})+$"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "redacted": { "const": true } }, "required": ["redacted"] },
+      "then": {
+        "properties": {
+          "runtime": { "not": { "required": ["executable_hex"] } },
+          "selected": {
+            "anyOf": [
+              { "type": "null" },
+              { "not": { "required": ["path_hex"] } }
+            ]
+          },
+          "candidates": { "items": { "not": { "required": ["path_hex"] } } }
+        }
+      }
+    }
+  ]
+}

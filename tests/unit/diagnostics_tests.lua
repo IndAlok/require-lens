@@ -1,0 +1,561 @@
+return function(T, eq)
+  local diagnostics = dofile(arg[1] .. "/src/diagnostics.lua")
+  local module_name = "__require_lens_diagnostics_test"
+
+  local function with_package(fn, extra_names)
+    local package_table = package
+    local field = diagnostics.describe_searchers().field
+    local searchers = rawget(package_table, field)
+    local length = #searchers
+    local original = {}
+    for index = 1, length do original[index] = rawget(searchers, index) end
+    local loaded = rawget(package_table, "loaded")
+    local preload = rawget(package_table, "preload")
+    local names = { module_name }
+    for _, name in ipairs(extra_names or {}) do names[#names + 1] = name end
+    local prior = {}
+    for _, name in ipairs(names) do
+      prior[name] = { loaded = rawget(loaded, name), preload = rawget(preload, name) }
+    end
+
+    local ok, result = pcall(fn, {
+      package = package_table,
+      field = field,
+      searchers = searchers,
+      loaded = loaded,
+      preload = preload,
+    })
+
+    diagnostics.disable_trace()
+    rawset(_G, "package", package_table)
+    rawset(package_table, field, searchers)
+    for index = 1, length do rawset(searchers, index, original[index]) end
+    for _, name in ipairs(names) do
+      rawset(loaded, name, prior[name].loaded)
+      rawset(preload, name, prior[name].preload)
+    end
+    if not ok then error(result, 0) end
+    return result
+  end
+
+  local function has_event(events, wanted)
+    for _, item in ipairs(events) do
+      if item.kind == wanted then return true end
+    end
+    return false
+  end
+
+  T.test("U17 snapshot reads package state without invoking callbacks", function()
+    with_package(function(ctx)
+      local searcher_calls, preload_calls = 0, 0
+      rawset(ctx.loaded, module_name, { secret = "not copied" })
+      rawset(ctx.preload, module_name, function()
+        preload_calls = preload_calls + 1
+      end)
+      rawset(ctx.searchers, 1, function()
+        searcher_calls = searcher_calls + 1
+      end)
+
+      local before = {
+        path = rawget(ctx.package, "path"),
+        cpath = rawget(ctx.package, "cpath"),
+        loaded = rawget(ctx.package, "loaded"),
+        preload = rawget(ctx.package, "preload"),
+        searchers = rawget(ctx.package, ctx.field),
+      }
+      local report = diagnostics.snapshot({ entry_limit = 100000 })
+      eq(report.schema_version, 1)
+      eq(report.observation, "cooperative-live")
+      eq(report.package.available, true)
+      eq(report.package.searchers.field, ctx.field)
+      eq(report.package.searchers.entries[1].value_type, "function")
+      eq(searcher_calls, 0)
+      eq(preload_calls, 0)
+      eq(rawget(ctx.package, "path"), before.path)
+      eq(rawget(ctx.package, "cpath"), before.cpath)
+      eq(rawget(ctx.package, "loaded"), before.loaded)
+      eq(rawget(ctx.package, "preload"), before.preload)
+      eq(rawget(ctx.package, ctx.field), before.searchers)
+
+      local function has_name(entries)
+        for _, item in ipairs(entries) do
+          if item.name == module_name then return item end
+        end
+      end
+      local loaded_entry = has_name(report.package.loaded)
+      local preload_entry = has_name(report.package.preload)
+      eq(loaded_entry.value_type, "table")
+      eq(loaded_entry.truthy, true)
+      eq(preload_entry.value_type, "function")
+      eq(preload_entry.truthy, true)
+    end)
+  end)
+
+  T.test("U18 explicit searcher probe stops at a loader", function()
+    with_package(function(ctx)
+      local searcher_calls, loader_calls = 0, 0
+      rawset(ctx.loaded, module_name, nil)
+      rawset(ctx.searchers, 1, function()
+        searcher_calls = searcher_calls + 1
+        return function()
+          loader_calls = loader_calls + 1
+        end, nil, "trailing-data"
+      end)
+      local report = diagnostics.probe_searchers(module_name)
+      eq(report.outcome, "loader-selected")
+      eq(report.selected_searcher, 1)
+      eq(report.searchers[1].return_count, 3)
+      eq(report.searchers[1].loader_data_type, "nil")
+      eq(searcher_calls, 1)
+      eq(loader_calls, 0)
+    end)
+  end)
+
+  T.test("U19 full load trace delegates to require and restores searchers", function()
+    with_package(function(ctx)
+      local searcher_calls, loader_calls, loader_arguments = 0, 0, 0
+      rawset(ctx.loaded, module_name, nil)
+      rawset(ctx.searchers, 1, function()
+        searcher_calls = searcher_calls + 1
+        return function(...)
+          loader_calls = loader_calls + 1
+          loader_arguments = select("#", ...)
+          rawset(ctx.loaded, module_name, "diagnostic-loaded")
+          return "diagnostic-loaded"
+        end, "loader-data"
+      end)
+      local trace = assert(diagnostics.enable_load_trace())
+      eq(trace.active, true)
+      local nested, err = diagnostics.enable_searcher_trace()
+      eq(nested, nil)
+      assert(type(err) == "string")
+      eq(require(module_name), "diagnostic-loaded")
+      eq(searcher_calls, 1)
+      eq(loader_calls, 1)
+      assert(loader_arguments == 1 or loader_arguments == 2)
+      local report = diagnostics.disable_trace()
+      eq(report.active, false)
+      eq(report.changed, 0)
+      assert(report.restored >= 1)
+      eq(rawget(ctx.searchers, 1) == nil, false)
+      assert(has_event(report.events, "searcher-start"))
+      assert(has_event(report.events, "searcher-result"))
+      assert(has_event(report.events, "loader-start"))
+      assert(has_event(report.events, "loader-finish"))
+    end)
+  end)
+
+  T.test("U20 trace preserves nil values and reports loader errors", function()
+    with_package(function(ctx)
+      rawset(ctx.loaded, module_name, nil)
+      rawset(ctx.searchers, 1, function()
+        return function()
+          return nil, "middle", nil
+        end, nil, "searcher-tail"
+      end)
+      assert(diagnostics.enable_load_trace())
+      local loader, data, tail = ctx.searchers[1](module_name)
+      eq(type(loader), "function")
+      eq(data, nil)
+      eq(tail, "searcher-tail")
+      local function pack(...)
+        return { n = select("#", ...), ... }
+      end
+      local result = pack(loader(module_name, data, tail))
+      eq(result.n, 3)
+      eq(result[1], nil)
+      eq(result[2], "middle")
+      eq(result[3], nil)
+      local events = diagnostics.events()
+      local observed_count
+      for _, item in ipairs(events) do
+        if item.kind == "loader-finish" then observed_count = item.result_count end
+      end
+      eq(observed_count, 3)
+      diagnostics.disable_trace()
+
+      rawset(ctx.loaded, module_name, nil)
+      rawset(ctx.searchers, 1, function() error("expected searcher failure") end)
+      assert(diagnostics.enable_searcher_trace({ include_messages = true }))
+      local ok = pcall(require, module_name)
+      eq(ok, false)
+      local report = diagnostics.disable_trace()
+      assert(has_event(report.events, "searcher-error"))
+    end)
+  end)
+
+  T.test("U21 trace restoration does not overwrite changed searchers", function()
+    with_package(function(ctx)
+      local replacement = function() return "changed during trace" end
+      assert(diagnostics.enable_searcher_trace())
+      rawset(ctx.searchers, 1, replacement)
+      local report = diagnostics.disable_trace()
+      assert(report.changed >= 1)
+      eq(rawget(ctx.searchers, 1), replacement)
+      eq(report.searcher_table_replaced, false)
+      eq(report.package_table_replaced, false)
+    end)
+  end)
+
+  T.test("U23 snapshot and trace budgets resist unbounded and non-finite options", function()
+    with_package(function(ctx)
+      local report = diagnostics.snapshot({ entry_limit = math.huge })
+      eq(report.limits.entry_limit, 4096)
+      report = diagnostics.snapshot({ entry_limit = 1e300 })
+      eq(report.limits.entry_limit, 100000)
+      report = diagnostics.snapshot({ entry_limit = 0 / 0 })
+      eq(report.limits.entry_limit, 4096)
+
+      local callback_count = 0
+      local string_metatable = getmetatable("")
+      local original_index = string_metatable.__index
+      string_metatable.__index = function(value, key)
+        if key == "sub" then callback_count = callback_count + 1 end
+        if type(original_index) == "table" then return original_index[key] end
+        return original_index(value, key)
+      end
+      local ok, snapshot = pcall(diagnostics.snapshot)
+      string_metatable.__index = original_index
+      assert(ok, snapshot)
+      eq(callback_count, 0)
+
+      rawset(ctx.searchers, 1, function() return nil end)
+      local trace = assert(diagnostics.enable_searcher_trace({
+        event_limit = math.huge, depth_limit = math.huge, searcher_limit = math.huge,
+      }))
+      eq(trace.event_limit, 4096)
+      eq(trace.depth_limit, 64)
+      eq(trace.limited_searchers, false)
+      ctx.searchers[1](string.rep("x", 5000))
+      local events = diagnostics.events()
+      local truncated_module = false
+      for _, item in ipairs(events) do
+        if item.kind == "searcher-start" then
+          eq(#item.module, 4096)
+          eq(item.module_truncated, true)
+          truncated_module = true
+        end
+      end
+      eq(truncated_module, true)
+      diagnostics.disable_trace()
+
+      assert(diagnostics.enable_searcher_trace({ event_limit = 1e300, depth_limit = 1e300 }))
+      eq(diagnostics.trace_status().event_limit, 100000)
+      eq(diagnostics.trace_status().depth_limit, 1024)
+      diagnostics.disable_trace()
+
+      rawset(ctx.searchers, 1, function() return nil end)
+      assert(diagnostics.enable_searcher_trace({ event_limit = 1 }))
+      ctx.searchers[1](module_name)
+      local status = diagnostics.trace_status()
+      eq(#status.events, 1)
+      eq(status.truncated, true)
+      diagnostics.disable_trace()
+    end)
+  end)
+
+  T.test("U24 full trace records nested require calls", function()
+    local outer_name = module_name .. ".outer"
+    local inner_name = module_name .. ".inner"
+    with_package(function(ctx)
+      rawset(ctx.loaded, outer_name, nil)
+      rawset(ctx.loaded, inner_name, nil)
+      rawset(ctx.searchers, 1, function(name)
+        if name == outer_name then
+          return function()
+            local value = "outer:" .. require(inner_name)
+            rawset(ctx.loaded, outer_name, value)
+            return value
+          end
+        elseif name == inner_name then
+          return function()
+            rawset(ctx.loaded, inner_name, "inner")
+            return "inner"
+          end
+        end
+      end)
+      assert(diagnostics.enable_load_trace())
+      eq(require(outer_name), "outer:inner")
+      local report = diagnostics.disable_trace()
+      local outer_start, inner_start, inner_loader = false, false, false
+      for _, item in ipairs(report.events) do
+        if item.kind == "searcher-start" and item.module == outer_name then
+          outer_start = true
+        elseif item.kind == "searcher-start" and item.module == inner_name then
+          inner_start = true
+        elseif item.kind == "loader-start" and item.module == inner_name then
+          inner_loader = true
+        end
+      end
+      eq(outer_start, true)
+      eq(inner_start, true)
+      eq(inner_loader, true)
+    end, { outer_name, inner_name })
+  end)
+
+  T.test("U26 searcher holes stop at the same slot as require", function()
+    local hole_name = module_name .. ".hole"
+    with_package(function(ctx)
+      local first_calls, tail_calls = 0, 0
+      local tail = function()
+        tail_calls = tail_calls + 1
+        return function() return true end
+      end
+      rawset(ctx.loaded, hole_name, nil)
+      rawset(ctx.searchers, 1, function()
+        first_calls = first_calls + 1
+        return "first searcher miss"
+      end)
+      rawset(ctx.searchers, 2, nil)
+      rawset(ctx.searchers, 3, tail)
+
+      local info = diagnostics.snapshot().package.searchers
+      eq(info.length, 1)
+      eq(info.terminated_at, 2)
+      eq(info.unreachable_entries, true)
+      eq(info.entries[2].is_hole, true)
+      eq(info.entries[2].reachable, false)
+
+      local probe = diagnostics.probe_searchers(hole_name)
+      eq(probe.outcome, "not-found")
+      eq(probe.searchers_available, 1)
+      eq(probe.searcher_termination, 2)
+      eq(probe.unreachable_searchers, true)
+      eq(first_calls, 1)
+      eq(tail_calls, 0)
+
+      local trace = assert(diagnostics.enable_searcher_trace())
+      eq(trace.unreachable_searchers, true)
+      eq(rawget(ctx.searchers, 3), tail)
+      local ok = pcall(require, hole_name)
+      eq(ok, false)
+      local stopped = diagnostics.disable_trace()
+      eq(stopped.restored, 1)
+      eq(first_calls, 2)
+      eq(tail_calls, 0)
+    end, { hole_name })
+  end)
+
+  T.test("U27 searcher source metadata is optional and bounded", function()
+    with_package(function(ctx)
+      rawset(ctx.searchers, 1, function() return nil end)
+      local basic = diagnostics.snapshot().package.searchers.entries[1]
+      eq(basic.function_kind, "unknown")
+      eq(basic.source, nil)
+
+      local detailed = diagnostics.snapshot({ include_debug_metadata = true })
+        .package.searchers.entries[1]
+      eq(detailed.function_kind, "lua")
+      if type(debug) == "table" and type(debug.getinfo) == "function" then
+        assert(type(detailed.source) == "string")
+        assert(#detailed.source <= 4096)
+        assert(detailed.definition_line > 0)
+      end
+    end)
+  end)
+
+  T.test("U31 passive snapshot does not invoke replaced debug.getinfo", function()
+    local debug_table = rawget(_G, "debug")
+    if type(debug_table) ~= "table" then return end
+    local original = rawget(debug_table, "getinfo")
+    if type(original) ~= "function" then return end
+
+    local calls = 0
+    rawset(debug_table, "getinfo", function()
+      calls = calls + 1
+      return { what = "Lua", source = "private://synthetic", linedefined = 17 }
+    end)
+    local guarded
+    local ok, err = pcall(function()
+      guarded = dofile(arg[1] .. "/src/diagnostics.lua")
+      local passive = guarded.snapshot()
+      eq(passive.package.searchers.entries[1].function_kind, "unknown")
+      eq(calls, 0)
+      local detailed = guarded.snapshot({ include_debug_metadata = true })
+      eq(calls > 0, true)
+      eq(detailed.package.searchers.entries[1].function_kind, "lua")
+      eq(detailed.package.searchers.entries[1].source, "private://synthetic")
+      eq(detailed.package.searchers.entries[1].definition_line, 17)
+    end)
+    rawset(debug_table, "getinfo", original)
+    assert(ok, err)
+  end)
+
+  T.test("U32 adapter registration and listing are passive and bounded", function()
+    local callback_calls = 0
+    local semantics = { selection = "searcher order is application-defined" }
+    local adapter = setmetatable({
+      api_version = 1,
+      id = "unit-adapter",
+      label = "Unit test adapter",
+      semantics = semantics,
+      limitations = { "test evidence only" },
+      identify = function(input)
+        callback_calls = callback_calls + 1
+        return type(input) == "table" and rawget(input, "recognized") == true
+      end,
+      inspect = function(input)
+        callback_calls = callback_calls + 1
+        return { module = rawget(input, "module"), evidence = "caller-supplied" }
+      end,
+    }, { __index = function() error("adapter __index must not run") end })
+
+    local registered = assert(diagnostics.register_adapter(adapter))
+    eq(registered.id, "unit-adapter")
+    eq(registered.api_version, 1)
+    local duplicate, duplicate_err = diagnostics.register_adapter(adapter)
+    eq(duplicate, nil)
+    assert(duplicate_err:find("already registered", 1, true) ~= nil)
+    local mismatch, mismatch_err = diagnostics.register_adapter({
+      api_version = 99, id = "unit-version", label = "bad", identify = function() end,
+    })
+    eq(mismatch, nil)
+    assert(mismatch_err:find("unsupported", 1, true) ~= nil)
+
+    semantics.selection = "caller mutation after registration"
+    local listed = diagnostics.adapters()
+    local found
+    for _, item in ipairs(listed) do
+      if item.id == "unit-adapter" then found = item end
+    end
+    assert(found ~= nil)
+    eq(found.semantics.selection, "searcher order is application-defined")
+    found.semantics.selection = "mutation of returned listing"
+    local snapshot = diagnostics.snapshot()
+    local snapshot_entry
+    for _, item in ipairs(snapshot.adapters) do
+      if item.id == "unit-adapter" then snapshot_entry = item end
+    end
+    assert(snapshot_entry ~= nil)
+    eq(snapshot_entry.semantics.selection, "searcher order is application-defined")
+    eq(callback_calls, 0)
+
+    local denied, denied_err = diagnostics.run_adapter("unit-adapter", "identify", {})
+    eq(denied, nil)
+    assert(denied_err:find("allow_execution", 1, true) ~= nil)
+    eq(callback_calls, 0)
+    local identified = assert(diagnostics.run_adapter("unit-adapter", "identify",
+      { recognized = true }, { allow_execution = true }))
+    eq(identified.outcome, "ok")
+    eq(identified.data, true)
+    eq(callback_calls, 1)
+    local inspected = assert(diagnostics.run_adapter("unit-adapter", "inspect",
+      { module = "private.name" }, { allow_execution = true }))
+    eq(inspected.data.module, "private.name")
+    eq(inspected.data.evidence, "caller-supplied")
+
+    local unregistered = diagnostics.unregister_adapter("unit-adapter")
+    eq(unregistered, true)
+    eq(diagnostics.unregister_adapter("unit-adapter"), false)
+  end)
+
+  T.test("U33 adapter execution returns bounded errors and sanitized results", function()
+    local cyclic = {}
+    cyclic.self = cyclic
+    assert(diagnostics.register_adapter({
+      api_version = 1, id = "unit-invalid-result", label = "Invalid result test",
+      inspect = function() return cyclic end,
+    }))
+    local result = assert(diagnostics.run_adapter("unit-invalid-result", "inspect", nil,
+      { allow_execution = true }))
+    eq(result.outcome, "invalid-adapter-result")
+    eq(result.error, "cyclic table")
+    assert(diagnostics.unregister_adapter("unit-invalid-result"))
+
+    assert(diagnostics.register_adapter({
+      api_version = 1, id = "unit-error", label = "Error test",
+      inspect = function() error("private adapter detail") end,
+    }))
+    result = assert(diagnostics.run_adapter("unit-error", "inspect", nil,
+      { allow_execution = true }))
+    eq(result.outcome, "adapter-error")
+    eq(result.error_message, nil)
+    result = assert(diagnostics.run_adapter("unit-error", "inspect", nil,
+      { allow_execution = true, include_messages = true }))
+    assert(result.error_message:find("private adapter detail", 1, true) ~= nil)
+    assert(diagnostics.unregister_adapter("unit-error"))
+  end)
+
+  T.test("U34 Fennel example adapter reports only supplied evidence", function()
+    local adapter = dofile(arg[1] .. "/examples/adapters/fennel_cache.lua")
+    assert(diagnostics.register_adapter(adapter))
+    local input = setmetatable({
+      searcher_family = "fennel",
+      module = "app.view",
+      selected_source = "src/app/view.fnl",
+      cache = { status = "corrupt", path = "/private/cache/item" },
+    }, { __index = function() error("adapter must use supplied raw fields") end })
+    local result = assert(diagnostics.run_adapter(adapter.id, "identify", input,
+      { allow_execution = true }))
+    eq(result.data, true)
+    result = assert(diagnostics.run_adapter(adapter.id, "inspect", input,
+      { allow_execution = true }))
+    eq(result.data.evidence_source, "caller-supplied")
+    eq(result.data.cache_status, "corrupt")
+    result = assert(diagnostics.run_adapter(adapter.id, "findings", input,
+      { allow_execution = true }))
+    eq(result.data[1].id, "fennel.cache.corrupt")
+    assert(diagnostics.unregister_adapter(adapter.id))
+  end)
+
+  T.test("U35 adapter metadata and result enforce aggregate byte budgets", function()
+    local oversized_metadata = {}
+    for index = 1, 65 do oversized_metadata["field" .. index] = string.rep("m", 1024) end
+    local rejected, metadata_err = diagnostics.register_adapter({
+      api_version = 1, id = "unit-large-metadata", label = "Large metadata",
+      semantics = oversized_metadata, identify = function() return true end,
+    })
+    eq(rejected, nil)
+    assert(metadata_err:find("byte limit", 1, true) ~= nil)
+
+    local oversized_result = {}
+    local repeated = string.rep("r", 4096)
+    for index = 1, 1025 do oversized_result[index] = repeated end
+    assert(diagnostics.register_adapter({
+      api_version = 1, id = "unit-large-result", label = "Large result",
+      inspect = function() return oversized_result end,
+    }))
+    local result = assert(diagnostics.run_adapter("unit-large-result", "inspect", nil,
+      { allow_execution = true }))
+    eq(result.outcome, "invalid-adapter-result")
+    eq(result.error, "byte limit exceeded")
+    assert(diagnostics.unregister_adapter("unit-large-result"))
+  end)
+
+  T.test("U36 adapter results reject mixed and sparse tables", function()
+    assert(diagnostics.register_adapter({
+      api_version = 1, id = "unit-table-shape", label = "Table shape test",
+      inspect = function(input) return input end,
+    }))
+    local result = assert(diagnostics.run_adapter("unit-table-shape", "inspect",
+      { [1] = "one", [3] = "three" }, { allow_execution = true }))
+    eq(result.outcome, "invalid-adapter-result")
+    eq(result.error, "sparse array")
+    result = assert(diagnostics.run_adapter("unit-table-shape", "inspect",
+      { item = "object", [1] = "array" }, { allow_execution = true }))
+    eq(result.outcome, "invalid-adapter-result")
+    eq(result.error, "mixed table key types")
+    assert(diagnostics.unregister_adapter("unit-table-shape"))
+  end)
+
+  T.test("U37 adapter identifiers and registration count are bounded", function()
+    local invalid, invalid_err = diagnostics.register_adapter({
+      api_version = 1, id = "-invalid", label = "Invalid id", identify = function() end,
+    })
+    eq(invalid, nil)
+    assert(invalid_err:find("adapter id", 1, true) ~= nil)
+    for index = 1, 32 do
+      local id = "unit-limit-" .. index
+      assert(diagnostics.register_adapter({
+        api_version = 1, id = id, label = id, identify = function() return true end,
+      }))
+    end
+    local extra, limit_err = diagnostics.register_adapter({
+      api_version = 1, id = "unit-limit-extra", label = "Extra",
+      identify = function() return true end,
+    })
+    eq(extra, nil)
+    assert(limit_err:find("limit", 1, true) ~= nil)
+    for index = 1, 32 do assert(diagnostics.unregister_adapter("unit-limit-" .. index)) end
+  end)
+end

@@ -1,6 +1,6 @@
 from pathlib import Path
 import json
-from rl_harness import effective_searchpath_error, lens, oracle, parse_json_report, write
+from rl_harness import effective_searchpath_error, is_lua51_style, lens, oracle, parse_json_report, write
 
 
 def run(version: str, tmp: Path, subcases: list[dict]) -> None:
@@ -8,7 +8,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     versioned = tmp / "versioned"
     write(generic / "envmod.lua", 'return "generic"\n')
     write(versioned / "envmod.lua", 'return "versioned"\n')
-    suffix = version[:3].replace(".", "_")
+    suffix = "5_1" if version == "luajit-2.1" else version[:3].replace(".", "_")
     env = {
         "LUA_PATH": str(generic / "?.lua"),
         "LUA_CPATH": str(tmp / "generic/?.so"),
@@ -18,8 +18,10 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     proc = lens(version, "envmod", env_extra=env, cwd=tmp)
     assert proc.returncode == 0, proc.stderr.decode()
     report = parse_json_report(proc)
-    assert report["selected"]["path"] == str(versioned / "envmod.lua")
-    subcases.append({"id": "R06.a", "status": "pass", "detail": "versioned path wins"})
+    expected_root = generic if is_lua51_style(version) else versioned
+    assert report["selected"]["path"] == str(expected_root / "envmod.lua")
+    subcases.append({"id": "R06.a", "status": "pass",
+                     "detail": "runtime-specific environment path precedence"})
 
     # Compare the candidate list with the interpreter's own expansion of a
     # doubled-separator path in a tree where no candidate can exist.

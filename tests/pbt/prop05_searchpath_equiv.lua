@@ -1,8 +1,9 @@
 local resolver = require("resolver")
+local runtime = require("runtime")
 local util = require("util")
 
 local names = { "a", "a.b", "foo-bar", "x_y", "a.b.c" }
-local versions = { "5.3.6", "5.4.8", "5.5.1" }
+local versions = { "5.1.5", "5.2.4", "5.3.6", "5.4.8", "5.5.1", "luajit-2.1" }
 
 local function split_semicolons(value)
   local parts, start = {}, 1
@@ -26,14 +27,32 @@ local function safe_path(suffix)
 end
 
 local function oracle_trace(lua_bin, name, path)
-  local script = string.format(
-    "local p,e=package.searchpath(%q,%q); if p then io.write('FOUND\\n') else io.write(tostring(e)) end",
-    name, path)
+  local script
+  if lua_bin:match("lua%-5%.1") then
+    script = string.format(
+      "package.path=%q; package.cpath=''; local r=package.loaders[2](%q); "
+        .. "if type(r)=='string' then io.write(r) else io.write('FOUND\\n') end",
+      path, name)
+  else
+    script = string.format(
+      "local p,e=package.searchpath(%q,%q); if p then io.write('FOUND\\n') else io.write(tostring(e)) end",
+      name, path)
+  end
   local command = "LC_ALL=C " .. util.shellquote(lua_bin) .. " -e "
-    .. util.shellquote(script) .. " 2>&1"
-  local pipe = io.popen(command, "r")
-  local output = pipe:read("*a")
-  pipe:close()
+    .. util.shellquote(script)
+  local output
+  local opened, pipe = pcall(io.popen, command .. " 2>&1", "r")
+  if opened and pipe ~= nil then
+    output = pipe:read("*a")
+    pipe:close()
+  else
+    local temporary = os.tmpname()
+    os.execute(command .. " > " .. util.shellquote(temporary) .. " 2>&1")
+    local handle = assert(io.open(temporary, "rb"))
+    output = handle:read("*a")
+    handle:close()
+    os.remove(temporary)
+  end
   local trace = {}
   for entry in output:gmatch("no file '(.-)'") do
     trace[#trace + 1] = entry
@@ -59,12 +78,14 @@ return {
     pbt.check("prop05", { pbt.oneof(names), suffix_gen }, 100, function(name, suffix)
       local path = safe_path(suffix)
       for _, version in ipairs(versions) do
-        local lua_bin = ctx.deps .. "/lua-" .. version .. "/bin/lua"
+        local lua_bin = ctx.lua_bins[version]
         local expected, raw = oracle_trace(lua_bin, name, path)
         local name_path = resolver.to_path(name, "/")
+        local profile = version == "luajit-2.1"
+          and runtime.for_version("LuaJIT 2.1") or runtime.for_version("Lua " .. version:sub(1, 3))
         local resolution = resolver.resolve({
           name = name, name_path = name_path, root_name = name:match("^([^.]+)"),
-          is_dotted = name:find(".", 1, true) ~= nil, version = "Lua " .. version:sub(1, 3),
+          is_dotted = name:find(".", 1, true) ~= nil, version = profile.version, profile = profile,
           path = path, cpath = "",
           config = { dirsep = "/", sep = ";", mark = "?", igmark = "-" },
           loaded = {}, preload = {}, searchers_ok = true,

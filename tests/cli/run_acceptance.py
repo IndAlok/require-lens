@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Require Lens acceptance cases R01-R18 and write machine-readable results."""
+"""Run Require Lens acceptance cases and write machine-readable results."""
 from __future__ import annotations
 
 import argparse
@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rl_harness import LUA_VERSIONS, REPO, Result, SkipCase  # noqa: E402
 
-ALL_CASES = [f"r{i:02d}" for i in range(1, 19)]
+ALL_CASES = [f"r{i:02d}" for i in range(1, 22)]
 FAST_CASES = ["r01", "r02", "r03", "r04", "r05", "r06", "r14"]
 CASE_MODULES = {
     path.stem.split("_")[0]: path.stem

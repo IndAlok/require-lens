@@ -31,9 +31,19 @@ local fixed = {
 
 local function roundtrip(value)
   local command = "LC_ALL=C /bin/sh -c 'printf %s \"$1\"' sh " .. util.shellquote(value)
-  local pipe = io.popen(command, "r")
-  local output = pipe:read("*a")
-  pipe:close()
+  local opened, pipe = pcall(io.popen, command, "r")
+  local output
+  if opened and pipe ~= nil then
+    output = pipe:read("*a")
+    pipe:close()
+  else
+    local temporary = os.tmpname()
+    os.execute(command .. " > " .. util.shellquote(temporary))
+    local handle = assert(io.open(temporary, "rb"))
+    output = handle:read("*a")
+    handle:close()
+    os.remove(temporary)
+  end
   assert(output == value, "shellquote round trip changed bytes")
 end
 

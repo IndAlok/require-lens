@@ -3,15 +3,26 @@
 # interpreter, then the fast CLI acceptance cases.
 set -euo pipefail
 export LC_ALL=C
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
-for version in 5.3.6 5.4.8 5.5.1; do
-  [[ -x ".deps/lua-$version/bin/lua" ]] || {
+runtime_dir() {
+  case "$1" in
+    5.1.5) printf '%s' 'lua-5.1.5-posix' ;;
+    5.2.4) printf '%s' 'lua-5.2.4-posix' ;;
+    luajit-2.1) printf '%s' 'luajit-2.1' ;;
+    *) printf 'lua-%s' "$1" ;;
+  esac
+}
+for version in 5.1.5 5.2.4 5.3.6 5.4.8 5.4.8-int32 5.5.1 luajit-2.1; do
+  variant=$(runtime_dir "$version")
+  [[ -x ".deps/$variant/bin/lua" ]] || {
     printf 'run "make bootstrap" first (missing Lua %s)\n' "$version" >&2
     exit 2
   }
 done
 [[ -f build/require-lens.lua ]] || tools/bundle.sh >/dev/null
+printf '== portable archive extraction tests ==\n'
+python3 tests/test_portable_ci.py >/dev/null
 check_dir=$(mktemp -d)
 trap 'rm -rf -- "$check_dir"' EXIT
 .deps/lua-5.3.6/bin/lua tools/bundle.lua src "$check_dir/bundle-a.lua" "$(cat VERSION)"
@@ -22,8 +33,12 @@ if grep -F "$repo" build/require-lens.lua >/dev/null; then
   printf 'bundle contains an absolute build-host path\n' >&2
   exit 1
 fi
-for version in 5.3.6 5.4.8 5.5.1; do
-  lua=".deps/lua-$version/bin/lua"
+for version in 5.1.5 5.2.4 5.3.6 5.4.8 5.4.8-int32 5.5.1 luajit-2.1; do
+  if [[ "$version" == luajit-2.1 ]]; then
+    lua=.deps/luajit-2.1/bin/lua
+  else
+    lua=".deps/$(runtime_dir "$version")/bin/lua"
+  fi
   printf '== unit tests under Lua %s ==\n' "$version"
   "$lua" tests/unit/run-unit.lua "$repo" >/dev/null
   printf '== property tests under Lua %s ==\n' "$version"

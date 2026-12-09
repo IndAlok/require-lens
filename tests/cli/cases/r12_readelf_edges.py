@@ -2,9 +2,10 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 from elf_fixtures import header
-from rl_harness import build_c_module, findings, lens, parse_json_report
+from rl_harness import build_c_module, findings, lens, oracle, parse_json_report
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "c"
 
@@ -14,9 +15,16 @@ def make_tools(directory: Path, mode: str) -> None:
     stat_link = directory / "stat"
     if not stat_link.exists():
         os.symlink("/usr/bin/stat", stat_link)
+    timeout_link = directory / "timeout"
+    if not timeout_link.exists():
+        os.symlink("/usr/bin/timeout", timeout_link)
+    head_link = directory / "head"
+    if not head_link.exists():
+        os.symlink("/usr/bin/head", head_link)
     readelf = directory / "readelf"
     readelf.write_text(f"""#!/usr/bin/python3
 import os, sys
+import time
 if '--version' in sys.argv:
     print('GNU readelf (GNU Binutils) 2.44')
     raise SystemExit(0)
@@ -29,6 +37,11 @@ if mode == 'fail':
     raise SystemExit(1)
 if mode == 'huge':
     sys.stdout.write('x' * 2200000)
+    raise SystemExit(0)
+if mode == 'hang':
+    with open(os.environ['RL_HANG_PID_FILE'], 'w') as handle:
+        handle.write(str(os.getpid()))
+    time.sleep(30)
     raise SystemExit(0)
 os.execv('/usr/bin/readelf', ['/usr/bin/readelf'] + sys.argv[1:])
 """)
@@ -57,6 +70,62 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     report = parse_json_report(proc)
     assert "INSPECTION_LIMIT" in findings(report)
     subcases.append({"id": "R12.b", "status": "pass", "detail": "no dynamic symbols"})
+
+    dependency_dir = tmp / "dependency" / "deps"
+    dependency_dir.mkdir(parents=True)
+    dependency_source = tmp / "dependency" / "dep.c"
+    dependency_source.write_text("int lens_dependency(void) { return 9; }\n")
+    dependency_library = dependency_dir / "liblensdep.so"
+    subprocess.run(["gcc", "-shared", "-fPIC", str(dependency_source),
+                    "-Wl,-soname,liblensdep.so", "-o", str(dependency_library)],
+                   check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    module_source = tmp / "dependency" / "module.c"
+    module_source.write_text(
+        '#include "lua.h"\n'
+        'extern int lens_dependency(void);\n'
+        'int luaopen_demo(lua_State *L) {\n'
+        '  lua_newtable(L); lua_pushinteger(L, lens_dependency());\n'
+        '  lua_setfield(L, -2, "value"); return 1;\n'
+        '}\n')
+    dependency_module = tmp / "dependency" / "demo.so"
+    build_c_module(version, module_source, dependency_module, ldflags=[
+        "-L", str(dependency_dir), "-Wl,--no-as-needed", "-llensdep",
+        "-Wl,-rpath,$ORIGIN/deps:/home/lens-private-unique/private-libs",
+    ])
+    dynamic = subprocess.run(["readelf", "--wide", "--dynamic", "--",
+                              str(dependency_module)], check=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dynamic_output = dynamic.stdout.decode("utf-8", "replace")
+    assert "Shared library: [liblensdep.so]" in dynamic_output
+    assert "Library runpath: [$ORIGIN/deps:/home/lens-private-unique/private-libs]" \
+        in dynamic_output
+    cpath = str(dependency_module.parent / "?.so")
+    oracle_proc = oracle(version, 'assert(require("demo").value == 9)', cwd=tmp,
+                         env_extra={"LUA_PATH": empty_path, "LUA_CPATH": cpath})
+    assert oracle_proc.returncode == 0, oracle_proc.stderr.decode("utf-8", "replace")
+    proc = lens(version, "demo", lua_path=empty_path, cpath=cpath, cwd=tmp,
+                fmt="json")
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    report = parse_json_report(proc)
+    dependency_evidence = findings(report)["C_FILE"]["evidence"]
+    assert "DT_NEEDED" in dependency_evidence
+    assert "liblensdep.so" in dependency_evidence
+    assert "DT_RUNPATH" in dependency_evidence
+    assert "$ORIGIN/deps" in dependency_evidence
+    assert "dependency paths are not resolved" in dependency_evidence
+    assert report["outcome"] == "located"
+    subcases.append({"id": "R12.k", "status": "pass",
+                     "detail": "direct dependency declarations without resolution"})
+    redacted = lens(version, "demo", lua_path=empty_path, cpath=cpath, cwd=tmp,
+                    extra_args=["--redact"])
+    assert redacted.returncode == 0, redacted.stderr.decode("utf-8", "replace")
+    redacted_report = parse_json_report(redacted)
+    assert redacted_report["redacted"] is True
+    assert "/home/lens-private-unique/private-libs" not in redacted.stdout.decode(), \
+        redacted.stdout.decode()
+    assert "DT_RUNPATH" in findings(redacted_report)["C_FILE"]["evidence"]
+    subcases.append({"id": "R12.l", "status": "pass",
+                     "detail": "redacts private path embedded in ELF metadata"})
 
     protected = tmp / "protected" / "demo.so"
     build_c_module(version, FIXTURES / "protected_entry.c", protected)
@@ -102,5 +171,64 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
                 env_extra={"REQUIRE_LENS_TOOL_PATH": str(empty_tools)})
     assert proc.returncode == 2
     assert proc.stdout == b""
-    assert b"GNU stat" in proc.stderr and b"coreutils" in proc.stderr
+    assert b"GNU timeout" in proc.stderr and b"coreutils" in proc.stderr
     subcases.append({"id": "R12.h", "status": "pass", "detail": "missing utility"})
+
+    timeout_stat_only = tmp / "tools-stat-only"
+    timeout_stat_only.mkdir()
+    os.symlink("/usr/bin/timeout", timeout_stat_only / "timeout")
+    os.symlink("/usr/bin/stat", timeout_stat_only / "stat")
+    os.symlink("/usr/bin/head", timeout_stat_only / "head")
+    lua_file = tmp / "lua-without-readelf" / "demo.lua"
+    lua_file.parent.mkdir()
+    lua_file.write_text('return "source"\n')
+    proc = lens(version, "demo", lua_path=str(lua_file.parent / "?.lua"),
+                cpath=str(native.parent.parent / "?.so"), cwd=tmp,
+                env_extra={"REQUIRE_LENS_TOOL_PATH": str(timeout_stat_only)})
+    assert proc.returncode == 0, proc.stderr.decode()
+    native_proc = lens(version, "demo.core", lua_path=empty_path,
+                       cpath=str(native.parent.parent / "?.so"), cwd=tmp,
+                       env_extra={"REQUIRE_LENS_TOOL_PATH": str(timeout_stat_only)})
+    assert native_proc.returncode == 3, native_proc.stderr.decode()
+    native_report = parse_json_report(native_proc)
+    assert "INSPECTION_LIMIT" in findings(native_report)
+    subcases.append({"id": "R12.i", "status": "pass",
+                     "detail": "Lua lookup works without optional readelf"})
+
+    no_head = tmp / "tools-without-head"
+    no_head.mkdir()
+    os.symlink("/usr/bin/timeout", no_head / "timeout")
+    os.symlink("/usr/bin/stat", no_head / "stat")
+    source_proc = lens(version, "demo", lua_path=str(lua_file.parent / "?.lua"),
+                       cpath=str(native.parent.parent / "?.so"), cwd=tmp,
+                       env_extra={"REQUIRE_LENS_TOOL_PATH": str(no_head)})
+    assert source_proc.returncode == 3, source_proc.stderr.decode()
+    source_report = parse_json_report(source_proc)
+    assert source_report["outcome"] == "uncertain"
+    assert source_report["selected"]["path"] == str(lua_file)
+    assert "INSPECTION_LIMIT" in findings(source_report)
+    subcases.append({"id": "R12.m", "status": "pass",
+                     "detail": "missing head preserves selection and reports bytecode uncertainty"})
+
+    if version == "5.4.8":
+        pid_file = tmp / "readelf-hang.pid"
+        started = time.monotonic()
+        proc = lens(version, "demo.core", lua_path=empty_path,
+                    cpath=str(native.parent.parent / "?.so"), cwd=tmp,
+                    env_extra={"REQUIRE_LENS_TOOL_PATH": str(tools),
+                               "RL_READELF_MODE": "hang",
+                               "RL_HANG_PID_FILE": str(pid_file)})
+        elapsed = time.monotonic() - started
+        assert proc.returncode == 3, proc.stderr.decode()
+        assert 10 <= elapsed < 25, elapsed
+        pid = int(pid_file.read_text())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            stat = Path(f"/proc/{pid}/stat")
+            assert stat.is_file() and stat.read_text().rpartition(") ")[2].split()[0] == "Z"
+        assert "INSPECTION_LIMIT" in findings(parse_json_report(proc))
+        subcases.append({"id": "R12.j", "status": "pass",
+                         "detail": "hung readelf timed out and was terminated"})

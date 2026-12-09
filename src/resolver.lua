@@ -1,8 +1,9 @@
--- Ordered module-resolution model for stock Lua 5.3, 5.4 and 5.5.
+-- Ordered module-resolution model for stock Lua runtimes described by runtime.lua.
 -- This module is pure: all file inspection is performed by an injected
 -- platform adapter, and it never calls a loader, searcher or package.loadlib.
 
 local util = require("util")
+local runtime = require("runtime")
 
 local M = {}
 
@@ -72,12 +73,12 @@ function M.parse_config(config)
   }
 end
 
--- Lua 5.3 skips runs of path separators. Lua 5.4/5.5 keep empty templates
--- (an empty template becomes the file name ""). An empty path string has no
--- templates in either implementation.
+-- Lua 5.1-5.3 skip runs of path separators. Lua 5.4/5.5 keep empty templates;
+-- an empty path is one empty template in those versions.
 function M.split_templates(version, path, sep)
   local templates = {}
-  if version == "Lua 5.3" then
+  local profile = type(version) == "table" and version or runtime.for_version(version)
+  if profile == nil or not profile.preserve_empty_path_templates then
     if path == "" then
       return templates
     end
@@ -131,16 +132,8 @@ function M.substitute(template, mark, name_with_dirsep)
   end))
 end
 
-function M.entry_points(name, igmark)
-  local converted = (name:gsub("%.", "_"))
-  if igmark ~= nil and igmark ~= "" then
-    local pos = converted:find(igmark, 1, true)
-    if pos ~= nil then
-      return "luaopen_" .. converted:sub(1, pos - 1),
-        "luaopen_" .. converted:sub(pos + 1)
-    end
-  end
-  return "luaopen_" .. converted, nil
+function M.entry_points(name, igmark, profile)
+  return runtime.entry_points(name, igmark, profile)
 end
 
 local function stage_template_count(templates)
@@ -166,7 +159,7 @@ function M.candidate_iter(ctx)
     if stage == nil then
       return false
     end
-    state.templates = M.split_templates(ctx.version, stage.path, ctx.config.sep)
+    state.templates = M.split_templates(ctx.profile or ctx.version, stage.path, ctx.config.sep)
     state.index = 0
     state.truncated = false
     if stage_template_count(state.templates) > budget then
@@ -257,9 +250,9 @@ function M.resolve(ctx, adapter)
     first_uninspectable = nil,
   }
   resolution.entry_point, resolution.fallback_entry_point =
-    M.entry_points(ctx.name, ctx.config.igmark)
+    M.entry_points(ctx.name, ctx.config.igmark, ctx.profile)
 
-  local loaded_value = ctx.loaded[ctx.name]
+  local loaded_value = rawget(ctx.loaded, ctx.name)
   if loaded_value ~= nil and loaded_value ~= false then
     resolution.selected_kind = "loaded"
     resolution.selected = { stage = "loaded" }
@@ -268,7 +261,7 @@ function M.resolve(ctx, adapter)
   end
 
   if resolution.selected_kind == nil then
-    local preload_value = ctx.preload[ctx.name]
+    local preload_value = rawget(ctx.preload, ctx.name)
     if type(preload_value) == "function" then
       resolution.selected_kind = "preload"
       resolution.selected = { stage = "preload" }
@@ -279,6 +272,8 @@ function M.resolve(ctx, adapter)
 
   local iter, iter_limits = M.candidate_iter(ctx)
   local winner = nil
+  local root_candidates = {}
+  local root_searcher_done = false
   local uninspectable_seen = false
   local first_uninspectable = nil
   local fatal = nil
@@ -316,6 +311,21 @@ function M.resolve(ctx, adapter)
       if is_readable_class(class) then
         if resolution.selected_kind == "loaded" or resolution.selected_kind == "preload" then
           state = "shadowed"
+        elseif resolution.selected_kind == "provisional" then
+          -- An earlier candidate may stop or miss at runtime. Later files are
+          -- not proven shadowed when that earlier behavior is unknown.
+          state = "possible"
+        elseif candidate.stage == "croot" and winner == nil then
+          -- findfile returns the first readable root library. If that file
+          -- lacks the requested entry point, the searcher returns a miss; it
+          -- does not try a later root-library template.
+          if root_searcher_done then
+            state = "shadowed"
+          else
+            state = uninspectable_seen and "possible" or "entrypoint_unconfirmed"
+            root_candidates[#root_candidates + 1] = candidate
+            root_searcher_done = true
+          end
         elseif winner == nil then
           if uninspectable_seen then
             state = "provisional"
@@ -329,8 +339,10 @@ function M.resolve(ctx, adapter)
             resolution.selected = { stage = candidate.stage, path = candidate.path,
                                     template_index = candidate.template_index }
           end
-        else
+        elseif resolution.selected_kind == "selected" then
           state = "shadowed"
+        else
+          state = "possible"
         end
       else
         state = candidate_state_from_class(class)
@@ -390,6 +402,16 @@ function M.resolve(ctx, adapter)
     end
   end
 
+  resolution.root_candidates = {}
+  for _, candidate in ipairs(root_candidates) do
+    for _, record in ipairs(resolution.candidates) do
+      if record.stage == candidate.stage and record.path == candidate.path
+        and record.template_index == candidate.template_index then
+        resolution.root_candidates[#resolution.root_candidates + 1] = record
+        break
+      end
+    end
+  end
   if winner ~= nil then
     -- Store the classified candidate record, not the raw iterator record, so
     -- the rule engine can see the file kind and size.
@@ -405,9 +427,12 @@ function M.resolve(ctx, adapter)
   if resolution.selected_kind == nil then
     if uninspectable_seen then
       resolution.first_uninspectable = first_uninspectable
-    else
+    elseif #resolution.root_candidates == 0 then
       resolution.no_match = true
     end
+  end
+  if resolution.selected_kind == nil and #resolution.root_candidates > 0 then
+    resolution.selected_kind = "candidate_unconfirmed"
   end
   resolution.fatal = fatal
   return resolution

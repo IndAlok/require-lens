@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Added cooperative snapshots and custom-searcher/load tracing for initialized
+  applications.
+- Added deterministic report redaction, a versioned JSON schema and portable
+  schema packaging.
+- Added pinned PUC Lua 5.1–5.5 and LuaJIT test coverage plus a Fennel searcher
+  and cache example with tracked-input checks.
+- Added a versioned live adapter API with explicit callback execution, bounded
+  metadata/results, and a Fennel cache evidence adapter.
+- Added opt-in literal `require` call evidence in report schema v2. The bounded
+  lexical scan is explicitly incomplete and does not resolve or load modules.
+- Clarified the `package.searchpath` comparison and Lua 5.4 source-versus-binary
+  compatibility example.
+
 ## 1.0.0
 
 First stable release. Includes Lua module search diagnostics, native module

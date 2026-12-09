@@ -1,6 +1,5 @@
--- Small ELF identification reader and dynamic-symbol adapter.
--- Parsing is deliberately limited to the 20-byte header prefix and the
--- rows of `readelf --wide --dyn-syms`; it does not emulate the linker.
+-- Small ELF identification, dynamic-symbol, and dependency metadata adapter.
+-- It does not emulate the platform dynamic linker.
 
 local M = {}
 
@@ -75,12 +74,18 @@ function M.identify(bytes)
       reason = "ELF identification version " .. tostring(ident_version) .. " (1 expected)",
     }
   end
-  local endian = enc == 1 and "<" or ">"
-  local e_type, e_machine = string.unpack(endian .. "I2I2", bytes, 17)
+  local function read_u16(offset)
+    local first, second = bytes:byte(offset, offset + 1)
+    if enc == 1 then
+      return first + second * 256
+    end
+    return first * 256 + second
+  end
+  local e_type, e_machine = read_u16(17), read_u16(19)
   return {
     kind = "ok", magic = true, class = class, enc = enc,
     ident_version = ident_version, e_type = e_type, e_machine = e_machine,
-    endian = endian,
+    endian = enc == 1 and "<" or ">",
   }
 end
 
@@ -148,6 +153,13 @@ function M.parse_dynsyms(result, wanted)
   end
   if result.popen_failed then
     return { ok = false, reason = result.error or "readelf could not be started" }
+  end
+  if result.tool_error ~= nil then
+    return { ok = false, reason = result.tool_error.message
+      or "GNU readelf is unavailable for native symbol inspection" }
+  end
+  if result.timed_out then
+    return { ok = false, reason = result.error or "readelf exceeded its command timeout" }
   end
   if result.truncated then
     return { ok = false, reason = result.error or "readelf output exceeded the capture budget" }
@@ -218,6 +230,175 @@ function M.parse_dynsyms(result, wanted)
     end
   end
   return { ok = true, rows = kept, declared = declared, parsed = #rows }
+end
+
+local DYNAMIC_LINE_LIMIT = 8192
+local DYNAMIC_TAG_LIMIT = 4096
+local DYNAMIC_NEEDED_LIMIT = 64
+local DYNAMIC_PATH_LIMIT = 16
+local DYNAMIC_STRING_LIMIT = 4096
+local DYNAMIC_TEXT_LIMIT = 65536
+
+local DYNAMIC_REASON_LIMIT = 512
+local raw_get = rawget
+
+local function dynamic_reason(value, fallback)
+  if type(value) ~= "string" then return fallback end
+  if #value > DYNAMIC_REASON_LIMIT then
+    return value:sub(1, DYNAMIC_REASON_LIMIT) .. "..."
+  end
+  return value
+end
+
+local function dynamic_error(result, fallback)
+  if type(result) ~= "table" then return "readelf result is not a record" end
+  if raw_get(result, "popen_failed") then
+    return dynamic_reason(raw_get(result, "error"), "readelf could not be started")
+  end
+  local tool_error = raw_get(result, "tool_error")
+  if tool_error ~= nil then
+    if type(tool_error) == "table" then
+      return dynamic_reason(raw_get(tool_error, "message"), "GNU readelf is unavailable")
+    end
+    return "GNU readelf is unavailable"
+  end
+  if raw_get(result, "timed_out") then
+    return dynamic_reason(raw_get(result, "error"), "readelf exceeded its command timeout")
+  end
+  if raw_get(result, "truncated") then
+    return dynamic_reason(raw_get(result, "error"), "readelf output exceeded the capture budget")
+  end
+  if raw_get(result, "ok") ~= true then
+    local raw_output = raw_get(result, "output")
+    local output = type(raw_output) == "string" and raw_output or ""
+    local first = dynamic_reason(output:match("^([^\n]*)"), "")
+    local raw_status = raw_get(result, "status")
+    local status = type(raw_status) == "number" and tostring(raw_status) or "unknown"
+    return "readelf exited with status " .. status .. (first ~= "" and (": " .. first) or "")
+  end
+  if type(raw_get(result, "output")) ~= "string" then
+    return "readelf output is not a string"
+  end
+  return fallback
+end
+
+local function dynamic_string(value, prefix)
+  local contents = value:match("^" .. prefix .. "%s*%[(.*)%]%s*$")
+  if contents == nil or #contents == 0 then return nil end
+  if #contents > DYNAMIC_STRING_LIMIT then return nil end
+  return contents
+end
+
+local function add_dynamic_value(list, value, limit, budget)
+  if value == nil then return false end
+  if #list >= limit or budget.bytes + #value > DYNAMIC_TEXT_LIMIT then
+    return false
+  end
+  list[#list + 1] = value
+  budget.bytes = budget.bytes + #value
+  return true
+end
+
+-- Parse only direct dependency declarations and embedded ELF search-path tags.
+-- These values do not establish which objects the runtime loader will select.
+function M.parse_dynamic(result)
+  if result == nil then return { ok = false, reason = "readelf was not run" } end
+  local error_text = dynamic_error(result)
+  if error_text ~= nil then return { ok = false, reason = error_text } end
+
+  local output = raw_get(result, "output")
+  local report = {
+    ok = true, has_dynamic = false, needed = {}, soname = nil,
+    rpath = {}, runpath = {}, nodeflib = false,
+  }
+  local saw_no_dynamic, saw_dynamic_section = false, false
+  local declared_entries = 0
+  local row_count, line_count = 0, 0
+  local string_budget = { bytes = 0 }
+  for line in (output .. "\n"):gmatch("(.-)\n") do
+    line_count = line_count + 1
+    if line_count > DYNAMIC_LINE_LIMIT then
+      return { ok = false, reason = "readelf dynamic output exceeded the line limit" }
+    end
+    if looks_like_error(line) then
+      return { ok = false, reason = "readelf reported an error or warning" }
+    end
+    if line:find("There is no dynamic section in this file", 1, true) then
+      saw_no_dynamic = true
+    end
+    if line:match("^Dynamic section at ") then
+      saw_dynamic_section = true
+      report.has_dynamic = true
+      local declared = line:match(" contains (%d+) entries:%s*$")
+      if declared == nil then
+        return { ok = false, reason = "unparseable readelf dynamic-section header" }
+      end
+      declared = tonumber(declared)
+      if declared == nil or declared > DYNAMIC_TAG_LIMIT - declared_entries then
+        return { ok = false, reason = "readelf dynamic tags exceeded the count limit" }
+      end
+      declared_entries = declared_entries + declared
+    end
+
+    local tag, value = line:match("^%s*0x%x+%s+%(([^%)]+)%)%s*(.-)%s*$")
+    if tag ~= nil then
+      row_count = row_count + 1
+      if row_count > DYNAMIC_TAG_LIMIT then
+        return { ok = false, reason = "readelf dynamic section exceeded the row limit" }
+      end
+      report.has_dynamic = true
+      if tag == "NEEDED" then
+        local name = dynamic_string(value, "Shared library:")
+        if name == nil then
+          return { ok = false, reason = "unparseable or oversized DT_NEEDED entry" }
+        end
+        if not add_dynamic_value(report.needed, name, DYNAMIC_NEEDED_LIMIT, string_budget) then
+          return { ok = false, reason = "DT_NEEDED entries exceeded their count or byte limit" }
+        end
+        report.has_dynamic = true
+      elseif tag == "SONAME" then
+        local name = dynamic_string(value, "Library soname:")
+        if name == nil then return { ok = false, reason = "unparseable or oversized DT_SONAME" } end
+        if report.soname ~= nil and report.soname ~= name then
+          return { ok = false, reason = "conflicting DT_SONAME entries" }
+        end
+        report.soname = name
+        string_budget.bytes = string_budget.bytes + #name
+        if string_budget.bytes > DYNAMIC_TEXT_LIMIT then
+          return { ok = false, reason = "dynamic string data exceeded the byte limit" }
+        end
+        report.has_dynamic = true
+      elseif tag == "RPATH" or tag == "RUNPATH" then
+        local label = tag == "RPATH" and "Library rpath:" or "Library runpath:"
+        local path = dynamic_string(value, label)
+        if path == nil then return { ok = false, reason = "unparseable or oversized " .. tag } end
+        local list = tag == "RPATH" and report.rpath or report.runpath
+        if not add_dynamic_value(list, path, DYNAMIC_PATH_LIMIT, string_budget) then
+          return { ok = false, reason = tag .. " entries exceeded their count or byte limit" }
+        end
+        report.has_dynamic = true
+      elseif tag == "FLAGS_1" then
+        local flags = value:match("^Flags:%s*(.-)%s*$")
+        if flags == nil then return { ok = false, reason = "unparseable DT_FLAGS_1 entry" } end
+        if (" " .. flags .. " "):find(" NODEFLIB ", 1, true) then report.nodeflib = true end
+        report.has_dynamic = true
+      end
+    end
+  end
+  if row_count > 0 and not saw_dynamic_section then
+    return { ok = false, reason = "readelf dynamic tags have no section header" }
+  end
+  if saw_dynamic_section and row_count ~= declared_entries then
+    return { ok = false, reason = "readelf declared " .. declared_entries
+      .. " dynamic tags but " .. row_count .. " rows were decoded" }
+  end
+  if row_count == 0 and not saw_no_dynamic and not saw_dynamic_section then
+    return { ok = false, reason = "readelf output has no recognizable dynamic section" }
+  end
+  if saw_no_dynamic and report.has_dynamic then
+    return { ok = false, reason = "readelf output mixes dynamic tags with a no-section notice" }
+  end
+  return report
 end
 
 function M.is_defined(row)

@@ -33,9 +33,12 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
 
     proc = lens(version, "bad", lua_path=str(bad / "?.lua"),
                 cpath=str(tmp / "empty/?.so"), cwd=tmp)
-    assert proc.returncode == 0, proc.stderr.decode()
+    assert proc.returncode == 1, proc.stderr.decode()
     report = parse_json_report(proc)
     assert report["selected"] == {"stage": "lua", "path": str(bad / "bad.lua")}
+    assert report["outcome"] == "blocked"
     lua_finding = next(f for f in report["findings"] if f["code"] == "LUA_FILE")
-    assert "syntax" in lua_finding["evidence"] and "not checked" in lua_finding["evidence"]
-    subcases.append({"id": "R04.b", "status": "pass", "detail": "syntax-error file still selected"})
+    assert "compiler rejects" in lua_finding["evidence"]
+    assert "line 1" in lua_finding["evidence"]
+    subcases.append({"id": "R04.b", "status": "pass",
+                     "detail": "selected syntax-error source is blocked without execution"})

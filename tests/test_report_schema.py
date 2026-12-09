@@ -1,0 +1,238 @@
+"""Validate real static reports and schema rejection behavior."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from jsonschema import Draft202012Validator
+
+
+REPO = Path(__file__).resolve().parents[1]
+SCHEMA_V1 = REPO / "docs" / "schemas" / "require-lens-report-v1.schema.json"
+SCHEMA_V2 = REPO / "docs" / "schemas" / "require-lens-report-v2.schema.json"
+LAUNCHERS = (REPO / "bin" / "require-lens", REPO / "bin" / "require-lens.py")
+
+
+def run_report(launcher: Path, lua: Path, module: str, cwd: Path,
+               lua_path: str, cpath: str, redact: bool = False,
+               source_dependencies: bool = False):
+    command = [str(launcher), "--lua", str(lua), "--format", "json"]
+    if launcher.suffix == ".py":
+        command.insert(0, sys.executable)
+    if redact:
+        command.append("--redact")
+    if source_dependencies:
+        command.append("--source-dependencies")
+    command.append(module)
+    env = {
+        "LC_ALL": "C",
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(cwd / "synthetic-home"),
+        "PWD": str(cwd),
+        "LUA_PATH": lua_path,
+        "LUA_CPATH": cpath,
+    }
+    process = subprocess.run(
+        command,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=20,
+        check=False,
+    )
+    if process.stderr:
+        raise AssertionError(process.stderr.decode("utf-8", "replace"))
+    try:
+        report = json.loads(process.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise AssertionError("launcher did not emit valid UTF-8 JSON") from error
+    return process.returncode, report, process.stdout
+
+
+def validate(validator: Draft202012Validator, report: dict, label: str) -> None:
+    errors = sorted(validator.iter_errors(report), key=lambda error: list(error.path))
+    if errors:
+        details = "; ".join(
+            "%s: %s" % ("/".join(map(str, error.path)) or "$", error.message)
+            for error in errors
+        )
+        raise AssertionError("%s violates report schema: %s" % (label, details))
+
+
+def check_invalid_documents(validator: Draft202012Validator, report: dict) -> None:
+    invalid = []
+    wrong_version = dict(report)
+    wrong_version["schema_version"] = 2
+    invalid.append(("unsupported schema version", wrong_version))
+
+    wrong_state = json.loads(json.dumps(report))
+    wrong_state["candidates"].append(
+        {"stage": "lua", "path": "unused.lua", "state": "imaginary"}
+    )
+    invalid.append(("unknown candidate state", wrong_state))
+
+    wrong_selected = json.loads(json.dumps(report))
+    wrong_selected["selected"] = {"stage": "loaded", "path": "unexpected.lua"}
+    invalid.append(("filesystem path on loaded selection", wrong_selected))
+
+    leaked_redaction = json.loads(json.dumps(report))
+    leaked_redaction["redacted"] = True
+    leaked_redaction.setdefault("runtime", {})["executable_hex"] = "2f746d70"
+    invalid.append(("reversible path bytes in redacted report", leaked_redaction))
+
+    for label, document in invalid:
+        if validator.is_valid(document):
+            raise AssertionError("schema accepted %s" % label)
+
+
+def check_invalid_v2_documents(validator: Draft202012Validator, report: dict) -> None:
+    invalid = []
+    wrong_version = json.loads(json.dumps(report))
+    wrong_version["schema_version"] = 1
+    invalid.append(("v1 version with v2 source field", wrong_version))
+    exhaustive = json.loads(json.dumps(report))
+    exhaustive["source_analysis"]["complete"] = True
+    invalid.append(("claimed exhaustive lexical scan", exhaustive))
+    malformed = json.loads(json.dumps(report))
+    malformed["source_analysis"]["literal_requires"].append(
+        {"module": "bad/name", "line": 1}
+    )
+    invalid.append(("invalid literal module name", malformed))
+    for label, document in invalid:
+        if validator.is_valid(document):
+            raise AssertionError("v2 schema accepted %s" % label)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lua", required=True, type=Path)
+    args = parser.parse_args()
+    args.lua = args.lua.resolve()
+    if not args.lua.is_file():
+        parser.error("Lua interpreter does not exist: %s" % args.lua)
+    if not os.name == "posix":
+        parser.error("report schema integration fixtures currently require POSIX paths")
+
+    schema_v1 = json.loads(SCHEMA_V1.read_text(encoding="utf-8"))
+    schema_v2 = json.loads(SCHEMA_V2.read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema_v1)
+    Draft202012Validator.check_schema(schema_v2)
+    validator = Draft202012Validator(schema_v1)
+    validator_v2 = Draft202012Validator(schema_v2)
+    passed = 0
+    with tempfile.TemporaryDirectory(prefix="require-lens-schema-") as temp:
+        root = Path(temp)
+        module_dir = root / "private project"
+        module_dir.mkdir()
+        (module_dir / "schema_source.lua").write_text(
+            'local dependency = require("schema_dep")\nreturn true\n', encoding="utf-8")
+        empty = root / "empty"
+        empty.mkdir()
+        empty_lua = str(empty / "?.lua")
+        empty_c = str(empty / "?.so")
+
+        for launcher_index, launcher in enumerate(LAUNCHERS):
+            if not launcher.is_file():
+                raise AssertionError("missing launcher: %s" % launcher)
+            cases = [
+                ("loaded module", "math", empty_lua, empty_c, False, 0),
+                ("missing module", "schema_missing", empty_lua, empty_c, False, 1),
+                ("source module", "schema_source", str(module_dir / "?.lua"), empty_c, False, 0),
+                ("redacted source", "schema_source", str(module_dir / "?.lua"), empty_c, True, 0),
+            ]
+            for label, module, lua_path, cpath, redact, expected_status in cases:
+                status, report, _ = run_report(
+                    launcher, args.lua, module, root, lua_path, cpath, redact
+                )
+                if status != expected_status:
+                    raise AssertionError("%s returned %s, expected %s" %
+                                         (label, status, expected_status))
+                validate(validator, report, "%s via %s" % (label, launcher.name))
+                if redact and report.get("redacted") is not True:
+                    raise AssertionError("redacted report marker is absent")
+                passed += 1
+
+            for label, module, lua_path, redact in (
+                ("source dependency evidence", "schema_source",
+                 str(module_dir / "?.lua"), False),
+                ("redacted source dependency evidence", "schema_source",
+                 str(module_dir / "?.lua"), True),
+                ("loaded module without source", "math", empty_lua, False),
+            ):
+                status, report, _ = run_report(
+                    launcher, args.lua, module, root, lua_path, empty_c,
+                    redact=redact, source_dependencies=True,
+                )
+                if status != 0:
+                    raise AssertionError("%s returned %s" % (label, status))
+                validate(validator_v2, report, "%s via %s" % (label, launcher.name))
+                if report["schema_version"] != 2:
+                    raise AssertionError("source dependency option did not select schema v2")
+                if module == "schema_source":
+                    analysis = report["source_analysis"]
+                    if analysis["status"] != "partial" or analysis["complete"]:
+                        raise AssertionError("source analysis overstated its completeness")
+                    if redact:
+                        if "schema_dep" in json.dumps(report) or "schema_source" in json.dumps(report):
+                            raise AssertionError("redacted v2 report retained module identifiers")
+                        dependency = analysis["literal_requires"][0]["module"]
+                        if dependency == report["module"] or not dependency.startswith("__rl_redacted_module_"):
+                            raise AssertionError("v2 module placeholders are inconsistent")
+                    elif analysis["literal_requires"] != [{"module": "schema_dep", "line": 1}]:
+                        raise AssertionError("unexpected literal require evidence")
+                elif report["source_analysis"]["status"] != "not_applicable":
+                    raise AssertionError("loaded module incorrectly claims source analysis")
+                if redact and report.get("redacted") is not True:
+                    raise AssertionError("redacted v2 report marker is absent")
+                if label == "source dependency evidence":
+                    check_invalid_v2_documents(validator_v2, report)
+                    passed += 3
+                passed += 1
+
+            raw_dir = (os.fsencode(root) + b"/private-\xff-directory-"
+                       + str(launcher_index).encode())
+            os.mkdir(raw_dir)
+            raw_file = raw_dir + b"/schema_bytes.lua"
+            with open(raw_file, "wb") as handle:
+                handle.write(b"return true\n")
+            raw_template = os.fsdecode(raw_dir) + "/?.lua"
+            for redact in (False, True):
+                status, report, output = run_report(
+                    launcher, args.lua, "schema_bytes", root,
+                    raw_template, empty_c, redact
+                )
+                if status != 0:
+                    raise AssertionError("invalid-byte report returned %s" % status)
+                validate(validator, report, "invalid-byte path via %s" % launcher.name)
+                if redact:
+                    if b"path_hex" in output or b"executable_hex" in output:
+                        raise AssertionError("redacted report retained reversible path bytes")
+                else:
+                    candidate = next(
+                        item for item in report["candidates"]
+                        if item.get("state") == "selected"
+                    )
+                    if bytes.fromhex(candidate["path_hex"]) != raw_file:
+                        raise AssertionError("path_hex does not preserve exact filesystem bytes")
+                passed += 1
+
+            status, report, _ = run_report(
+                launcher, args.lua, "schema_missing", root, empty_lua, empty_c
+            )
+            if status != 1:
+                raise AssertionError("negative schema fixture setup failed")
+            check_invalid_documents(validator, report)
+            passed += 4
+
+    print("report schema: PASS (%d report and rejection checks)" % passed)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

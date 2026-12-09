@@ -2,29 +2,32 @@
 # Build a reproducible versioned release archive and SHA256SUMS.
 set -euo pipefail
 export LC_ALL=C
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
 version=$(cat VERSION)
 name=require-lens-$version
 [[ -f build/require-lens.lua ]] || tools/bundle.sh >/dev/null
 rm -rf -- dist
 stage="$repo/dist/stage/$name"
-mkdir -p "$stage/bin" "$stage/share/require-lens" "$stage/docs"
+mkdir -p "$stage/bin" "$stage/share/require-lens" "$stage/docs" "$stage/examples"
 cp bin/require-lens "$stage/bin/require-lens"
 cp build/require-lens.lua "$stage/share/require-lens/require-lens.lua"
+cp src/diagnostics.lua "$stage/share/require-lens/diagnostics.lua"
+cp src/compile-probe.lua "$stage/share/require-lens/compile-probe.lua"
+cp src/source_deps.lua "$stage/share/require-lens/source-deps.lua"
 cp VERSION "$stage/share/require-lens/VERSION"
 cp VERSION "$stage/VERSION"
 cp Makefile "$stage/Makefile"
 cp LICENSE THIRD-PARTY-NOTICES.md README.md CHANGELOG.md "$stage/"
-mkdir -p "$stage/tools" "$stage/examples/ci"
+mkdir -p "$stage/tools"
 cp tools/install.sh "$stage/tools/install.sh"
 cp tools/install.py "$stage/tools/install.py"
 cp -R docs/. "$stage/docs"
-cp examples/ci/check-module.sh "$stage/examples/ci/check-module.sh"
+cp -R examples/. "$stage/examples"
 chmod 0755 "$stage/bin/require-lens" "$stage/tools/install.sh"
 chmod -R a+rX,u+w,go-w "$stage"
 chmod 0755 "$stage/bin/require-lens" "$stage/tools/install.sh"
-chmod 0755 "$stage/examples/ci/check-module.sh"
+find "$stage/examples" -type f -name '*.sh' -exec chmod 0755 {} +
 # The release Makefile contains install targets only.
 cp tools/release-Makefile "$stage/Makefile"
 chmod 0644 "$stage/Makefile"

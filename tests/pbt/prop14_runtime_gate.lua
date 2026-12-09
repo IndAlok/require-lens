@@ -11,8 +11,15 @@ return {
   name = "property 14: runtime gate rejects exactly a missing/mis-typed field",
   run = function(pbt, ctx)
     local bundle_source = read_file(ctx.bundle)
-    local real_searchers = package.searchers
+    local expected_compile_count = 0
+    for _ in bundle_source:gmatch("\ncompile_module%(") do
+      expected_compile_count = expected_compile_count + 1
+    end
+    assert(expected_compile_count > 0, "bundle contains no embedded project modules")
+    local real_searchers = package.searchers or package.loaders
     local real_load = load
+    local real_loadstring = loadstring
+    local real_setfenv = setfenv
     local real_os = os
 
     local function make_env(field, bad_value)
@@ -39,12 +46,17 @@ return {
         package = fake_package,
         type = type, tostring = tostring, tonumber = tonumber,
         ipairs = ipairs, pairs = pairs, select = select,
-        error = error, pcall = pcall, setmetatable = setmetatable,
+        error = error, pcall = pcall, setmetatable = setmetatable, rawget = rawget,
         loadstring = nil,
       }
-      fake.load = function(...)
+      fake.load = function(source, chunkname, mode)
         compile_count = compile_count + 1
-        return real_load(...)
+        if _VERSION == "Lua 5.1" then
+          local chunk, err = real_loadstring(source, chunkname)
+          if chunk ~= nil then real_setfenv(chunk, fake) end
+          return chunk, err
+        end
+        return real_load(source, chunkname, mode, fake)
       end
       fake._G = fake
       if field == "arg" then
@@ -65,21 +77,35 @@ return {
         or { false, 42, "wrong type", function() end }
       local bad_value = bad_values[bad_index]
       local env, compiled, output = make_env(field, bad_value)
-      local chunk = assert(load(bundle_source, "bundle", "t", env))
+      local chunk
+      if _VERSION == "Lua 5.1" then
+        chunk = assert(real_loadstring(bundle_source, "bundle"))
+        real_setfenv(chunk, env)
+      else
+        chunk = assert(real_load(bundle_source, "bundle", "t", env))
+      end
       local ok, err = pcall(chunk)
       local stderr_text = output()
       assert(not ok and type(err) == "table" and err.rl_exit == 2,
         "mis-typed " .. field .. " (case " .. bad_index .. ") was not rejected with exit 2")
       assert(compiled() == 0, "module source was compiled before the runtime gate")
-      assert(stderr_text:find("standalone PUC Lua interpreter", 1, true),
+      assert(stderr_text:find("standalone Lua interpreter", 1, true),
         "wrong rejection message for " .. field .. ": " .. stderr_text)
     end)
 
     local env, compiled = make_env(nil, nil)
-    local chunk = assert(load(bundle_source, "bundle", "t", env))
+    local chunk
+    if _VERSION == "Lua 5.1" then
+      chunk = assert(real_loadstring(bundle_source, "bundle"))
+      real_setfenv(chunk, env)
+    else
+      chunk = assert(real_load(bundle_source, "bundle", "t", env))
+    end
     local ok, err = pcall(chunk)
     assert(not ok and type(err) == "table" and err.rl_exit ~= nil,
       "well-typed runtime did not reach the CLI")
-    assert(compiled() == 8, "the eight project modules were not compiled")
+    assert(compiled() == expected_compile_count,
+      "runtime gate compiled " .. compiled() .. " of " .. expected_compile_count
+        .. " embedded project modules")
   end,
 }

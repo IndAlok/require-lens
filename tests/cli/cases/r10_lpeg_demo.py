@@ -20,8 +20,8 @@ def symbol_tokens(path: Path) -> set[str]:
 
 
 def run(version: str, tmp: Path, subcases: list[dict]) -> None:
-    if version == "5.5.1":
-        raise SkipCase("the LPeg compatibility case covers Lua 5.3.6 and 5.4.8")
+    if version in ("5.5.1", "luajit-2.1"):
+        raise SkipCase("the LPeg ABI case covers PUC Lua 5.3.6 and 5.4.8")
     modules = tmp / "modules"
     build_lpeg("5.3.6", modules / "5.3.6" / "lpeg.so")
     build_lpeg("5.4.8", modules / "5.4.8" / "lpeg.so")

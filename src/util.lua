@@ -1,5 +1,5 @@
 -- Byte-safe shared helpers for Require Lens.
--- Runs unchanged on stock Lua 5.3, 5.4 and 5.5. No `global` identifier,
+-- Runs unchanged on PUC Lua 5.1-5.5 and LuaJIT 2.1. No `global` identifier,
 -- no assignment to a `for` control variable and no <const>/<close> attributes.
 
 local M = {}

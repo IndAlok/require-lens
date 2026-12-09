@@ -1,8 +1,11 @@
 import json
 import os
 import re
+import sys
+import subprocess
 from pathlib import Path
-from rl_harness import REPO, build_c_module, finding_codes, findings, launcher, lens, lua_bin, parse_json_report, write
+from rl_harness import (REPO, base_env, build_c_module, finding_codes, findings,
+                        launcher, lens, lua_bin, parse_json_report, write)
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "c"
 
@@ -122,6 +125,44 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert b"\\xff" in text.stdout
     subcases.append({"id": "R14.h", "status": "pass", "detail": "invalid UTF-8 path"})
 
+    private_root = tmp / "alice-home" / "private project"
+    private_home = tmp / "alice-home"
+    write(private_root / "redacted_mod.lua", 'return "ok"\n')
+    redaction_env = {"HOME": str(private_home), "PWD": str(private_root)}
+    redacted_json = lens(version, "redacted_mod",
+                         lua_path=str(private_root / "?.lua"), cpath=empty_cpath,
+                         cwd=private_root, env_extra=redaction_env, extra_args=["--redact"])
+    assert redacted_json.returncode == 0, redacted_json.stderr.decode()
+    redacted_report = parse_json_report(redacted_json)
+    assert redacted_report["redacted"] is True
+    assert redacted_report["selected"]["path"].startswith("<project-path-")
+    assert os.fsencode(private_home) not in redacted_json.stdout
+    assert b"private project" not in redacted_json.stdout
+    assert b"path_hex" not in redacted_json.stdout
+
+    redacted_text = lens(version, "redacted_mod",
+                         lua_path=str(private_root / "?.lua"), cpath=empty_cpath,
+                         cwd=private_root, env_extra=redaction_env, fmt="text",
+                         extra_args=["--redact"])
+    assert redacted_text.returncode == 0, redacted_text.stderr.decode()
+    assert b"Privacy: redacted paths" in redacted_text.stdout
+    assert os.fsencode(private_home) not in redacted_text.stdout
+
+    portable_redacted = subprocess.run(
+        [sys.executable, str(REPO / "bin/require-lens.py"), "--lua",
+         str(lua_bin(version)), "--format", "json", "--redact", "redacted_mod"],
+        cwd=str(private_root), env={**base_env(), **redaction_env,
+                                    "LUA_PATH": str(private_root / "?.lua"),
+                                    "LUA_CPATH": empty_cpath},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert portable_redacted.returncode == 0, portable_redacted.stderr.decode()
+    portable_redacted_report = json.loads(portable_redacted.stdout)
+    assert portable_redacted_report["redacted"] is True
+    assert os.fsencode(private_home) not in portable_redacted.stdout
+    assert b"path_hex" not in portable_redacted.stdout
+    subcases.append({"id": "R14.l", "status": "pass",
+                     "detail": "source and portable redaction, paths and invalid UTF-8 bytes"})
+
     # CLI errors, help and version streams/statuses.
     errors = [
         ([launcher(), "--help"], 0),
@@ -147,31 +188,39 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
         if expected == 0:
             assert proc.stdout
             assert proc.stderr == b""
+            if command[-1] == "--help":
+                assert b"--redact" in proc.stdout
         else:
             assert proc.stdout == b""
             assert proc.stderr
     subcases.append({"id": "R14.i", "status": "pass", "detail": "CLI streams and exits"})
 
-    # Unsupported runtimes: Lua 5.1/5.2, 32-bit integers, a LuaJIT-like global,
-    # a non-Linux package.config and an interpreter without io.popen.
-    import subprocess
-    for legacy in ("5.1.5", "5.2.4"):
+    # Supported legacy and 32-bit builds, then unsupported runtime mutations.
+    for legacy in ("5.1.5", "5.2.4", "luajit-2.1"):
         proc = subprocess.run(
-            [str(launcher()), "--lua", str(REPO / ".deps" / f"lua-{legacy}" / "bin/lua"),
+            [str(launcher()), "--lua", str(lua_bin(legacy)),
              "--format", "json", "math"],
             cwd=str(tmp), env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        assert proc.returncode == 2, (legacy, proc.returncode)
-        assert proc.stdout == b""
-        assert b"supports stock Lua 5.3, 5.4 and 5.5" in proc.stderr
+        assert proc.returncode == 0, (legacy, proc.returncode, proc.stderr)
+        assert json.loads(proc.stdout)["outcome"] == "located"
+        assert proc.stderr == b""
     proc = subprocess.run(
-        [str(launcher()), "--lua", str(REPO / ".deps" / "lua-5.4.8-int32" / "bin/lua"),
-         "math"],
+        [str(launcher()), "--lua", str(lua_bin("5.4.8-int32")),
+         "--format", "json", "math"],
         cwd=str(tmp), env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    assert proc.returncode == 2
-    assert b"64-bit-integer" in proc.stderr
-
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert json.loads(proc.stdout)["runtime"]["integer_representation"] == "int32"
+    proc = subprocess.run(
+        [str(launcher()), "--lua", str(lua_bin("luajit-2.1")),
+         "--format", "json", "math"],
+        cwd=str(tmp), env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert proc.returncode == 0, proc.stderr.decode()
+    runtime = json.loads(proc.stdout)["runtime"]
+    assert runtime["implementation"] == "LuaJIT 2.1"
+    assert runtime["searchers_field"] == "loaders"
     def wrapper(name: str, code: str) -> Path:
         path = tmp / name
         path.write_text("#!/bin/sh\nexec \"" + str(lua_bin(version)) + "\" -e '"
@@ -204,3 +253,15 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert b"POSIX support" in proc.stderr
     subcases.append({"id": "R14.j", "status": "pass",
                      "detail": "runtime support boundary"})
+
+    portable_proc = subprocess.run(
+        [sys.executable, str(REPO / "bin/require-lens.py"),
+         "--lua", str(lua_bin(version)), "--format", "json", "math"],
+        cwd=str(tmp), env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert portable_proc.returncode == 0, portable_proc.stderr.decode()
+    portable_report = json.loads(portable_proc.stdout)
+    assert portable_report["outcome"] == "located"
+    assert portable_report["runtime"]["implementation"] == report["runtime"]["implementation"]
+    subcases.append({"id": "R14.k", "status": "pass",
+                     "detail": "portable Python launcher matches runtime identity"})

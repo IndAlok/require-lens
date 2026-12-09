@@ -1,8 +1,33 @@
 # Require Lens
 
-Require Lens shows how a fresh stock Lua interpreter searches for a module and
-checks static evidence that a native module can load. It does not load or run
-the module.
+Require Lens explains how a fresh stock Lua interpreter searches for a module
+and checks static evidence that can explain native loading failures. It never
+loads or runs the target module.
+
+`package.searchpath` can find a matching file in one path. It does not account
+for `package.loaded`, `package.preload`, the order of Lua and C searchers,
+shadowed candidates, or the selected native file's architecture and exported
+symbols. Require Lens reports those stages and evidence for the chosen file.
+On Linux, the shell launcher also records direct ELF dependency and search-path
+declarations. It does not claim to resolve those dependencies.
+
+Excerpt from the captured `make demo` run with Lua 5.4.8 and LPeg built for
+Lua 5.3.6:
+
+```text
+./modules/5.3.6/lpeg.so
+./modules/5.3.6/lpeg.so: undefined symbol: lua_newuserdata
+Likely C API mismatch. The selected file './modules/5.3.6/lpeg.so' has a strong undefined import of lua_newuserdata. A standard Lua 5.4 build uses lua_newuserdatauv for this operation, so the import likely reflects a build against older C API headers. A custom compatibility shim or a dependency could change runtime behavior; this is a hypothesis, not an identified header version.
+```
+
+`package.searchpath` finds the same file, but cannot identify the imported
+symbol. Require Lens reports a likely API mismatch without loading LPeg. The
+[reproducible demo](docs/demo.md) includes the compatible and incompatible
+cases and full captured output.
+
+An optional Lua library can snapshot an initialized application's package
+state and trace its searchers when explicitly enabled. Tracing executes the
+application's callbacks in that process; the default CLI does not.
 
 ## Install
 
@@ -20,10 +45,17 @@ make install PREFIX="$HOME/.local"
 Add `$HOME/.local/bin` to `PATH` to run `require-lens` by name.
 
 Use the portable ZIP on macOS, Windows, or Linux without GNU inspection tools.
-It runs with Python 3.9+ and a stock Lua 5.3, 5.4 or 5.5 interpreter. See
+It runs with Python 3.9+ and the Lua versions listed in the
+[runtime matrix](docs/platform-support.md). See
 [platform support](docs/platform-support.md) for the checks available on each
 system. The Linux shell launcher requires `/bin/sh`, GNU `stat` and GNU
-`readelf`.
+`timeout`. GNU `head` enables bounded Lua source, bytecode and native-header
+checks; GNU `readelf` adds native symbol inspection. If `head` is missing,
+module selection remains visible but selected Lua source/bytecode status is
+uncertain. Missing `readelf` leaves native symbol evidence unavailable.
+For a selected source file, the launcher also uses the target compiler in a
+bounded compile-only subprocess; it never invokes the resulting chunk. See
+the [source-check guide](docs/source-analysis.md) for limits and trust details.
 
 ## Use
 
@@ -32,6 +64,13 @@ Pass the absolute path to the Lua interpreter you want to inspect:
 ```sh
 require-lens --lua /absolute/path/to/lua --format json lpeg
 ```
+
+Add `--redact` before sharing a report; see the [redaction guide](docs/redaction.md).
+
+For an explicitly requested, incomplete list of literal `require` calls in a
+selected source file, add `--source-dependencies`. It emits schema v2 and does
+not resolve those names or execute the source. See the
+[source-check guide](docs/source-analysis.md).
 
 For the portable ZIP, run `bin/require-lens.py` with Python:
 
@@ -54,9 +93,11 @@ make build
 ./bin/require-lens --lua "$PWD/.deps/lua-5.4.8/bin/lua" lpeg
 ```
 
-`make bootstrap` downloads hash-pinned Lua and LPeg sources and builds the
-test interpreters. Build dependencies are a C compiler, GNU Make, curl, tar
-and sha256sum. Tests also need Python 3.10+ and GNU `readelf`.
+`make bootstrap` downloads hash-pinned PUC Lua, LuaJIT, LPeg and Fennel test
+sources and builds the test interpreters. Build dependencies are a C compiler,
+GNU Make, curl, tar and sha256sum. The Linux shell launcher needs GNU `stat`
+and `timeout`; bytecode and native header checks use GNU `head`, and native
+symbol checks use GNU `readelf`. Tests need Python 3.10+.
 
 ## Source checkout targets
 
@@ -67,9 +108,11 @@ provides `make install` and `make uninstall`.
 | --- | --- |
 | `make bootstrap` | Fetch pinned sources and build Lua interpreters |
 | `make build` | Build the standalone bundle and launcher |
-| `make test` | Run unit, property and CLI tests |
-| `make test-matrix` | Run integration tests across pinned Lua versions |
+| `make test` | Run unit, property, portable-archive and fast CLI tests |
+| `make test-matrix` | Run all acceptance cases across pinned PUC Lua and LuaJIT builds |
+| `make test-fennel` | Run the pinned Fennel integration on Lua 5.4 |
 | `make demo` | Show a native module ABI mismatch |
+| `make demo-fennel` | Run the Fennel searcher and cache demonstration |
 | `make dist` | Build the Linux archive and checksums |
 | `make install PREFIX=...` | Install under a chosen prefix |
 | `make uninstall PREFIX=...` | Remove files owned by that install |
@@ -80,6 +123,11 @@ provides `make install` and `make uninstall`.
 - [Platform support](docs/platform-support.md)
 - [CI example](docs/ci.md)
 - [Report schema](docs/report-schema.md)
-- [Limits](docs/limits.md)
+- [Limits and Linux tool requirements](docs/limits.md)
 - [Redacting reports](docs/redaction.md)
+- [Live diagnostics API](docs/library-api.md)
+- [Fennel searcher and cache example](docs/fennel.md)
+- [Lua bytecode checks](docs/bytecode.md)
+- [Lua source checks](docs/source-analysis.md)
+- [Security model](docs/security.md)
 - [ABI demo](docs/demo.md)

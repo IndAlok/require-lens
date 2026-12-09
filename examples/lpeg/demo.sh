@@ -2,7 +2,7 @@
 # Demonstrate an LPeg C API mismatch and diagnose it.
 set -euo pipefail
 export LC_ALL=C
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repo"
 deps=${REQUIRE_LENS_DEPS:-$repo/.deps}
 cache=${REQUIRE_LENS_CACHE:-$repo/.cache}

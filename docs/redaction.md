@@ -1,32 +1,42 @@
-# Redacting a report before sharing it
+# Redacting reports
 
-A report can contain paths from your home directory, staged install trees,
-rock trees and build directories. Remove or replace those strings before
-posting it publicly.
+Use `--redact` to create a shareable text or JSON report:
 
-## Fields to review
+```sh
+require-lens --lua /path/to/lua --format json --redact lpeg
+```
 
-- `runtime.executable`, and `executable_hex` when present.
-- `selected.path`, and `path_hex` when present.
-- Every `candidates[].path`, and `path_hex` when present.
-- Paths embedded in `findings[].evidence`, `findings[].action` and `limits`.
-- Environment-derived `LUA_PATH` / `LUA_CPATH` values that appear as
-  candidate paths.
+The report is copied and redacted before rendering; the diagnostic itself is
+unchanged. JSON includes `"redacted": true`. Path fields receive deterministic
+placeholders such as `<interpreter>`, `<project-path-1>`, `<project-dir-1>` and
+`<path-1>`. Repeated paths share a placeholder. Invalid path bytes are removed
+with the path, and redacted path fields never emit `path_hex` or
+`executable_hex`.
 
-Keep `schema_version`, `module`, `runtime.version`, `runtime.model`,
-`outcome`, `stage`, `state`, finding `code`, `confidence`, and the symbol names
-in evidence. They are usually enough for a maintainer to understand the
-problem. If you must redact bytes in a `path_hex` field, replace the whole
-field with a note instead of trying to edit individual hex pairs.
+For schema v2 reports, the root module name and literal dependency names are
+replaced with stable `__rl_redacted_module_N` identifiers. Repeated names keep
+the same identifier, so dependency relationships remain visible without
+exposing those names. Schema v1 module names retain their existing behavior.
 
-## Safe sharing checklist
+The redactor also replaces recognized Unix, drive-letter and UNC paths found
+in report text, and masks values assigned to common secret labels such as `token`,
+`password`, `secret`, `api_key`, `private_key` and `authorization`. It handles
+Bearer credentials and quoted assignments. Placeholder numbering is stable for
+identical reports.
 
-1. Replace home directory prefixes with `~`.
-2. Replace private project or employer names with `project-a`.
-3. Keep the selected path, the entry point and the import names visible.
-4. Do not include the source tree, credentials or private checkout URLs.
-5. State whether the report came from the source launcher, an installed
-   launcher, or a wrapper.
+Redaction is bounded to 10,000 report nodes, 2,048 recognized paths and
+65,536 bytes per text value. If a report exceeds these limits, the command
+returns an error without rendering that report.
 
-The issue template in `.github/ISSUE_TEMPLATE/diagnosis.md` requests this
-redacted report.
+## Limits
+
+Static reports do not include a complete environment dump, source contents or
+credentials. The redactor does not inspect every environment variable. Its
+path and secret recognition is pattern based, so it cannot guarantee removal
+of every secret embedded in arbitrary interpreter errors, user-generated
+messages, encoded data or unfamiliar credential formats. Review a report before
+sharing it, especially when it contains custom searcher output or trace events.
+
+The redactor only changes the emitted report. It does not alter files, caches,
+environment variables or the process being diagnosed. Require Lens does not
+upload reports or send telemetry.

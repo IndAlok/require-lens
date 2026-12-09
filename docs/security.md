@@ -1,0 +1,37 @@
+# Security model
+
+Require Lens separates static inspection from cooperative in-process tracing.
+
+## Static CLI
+
+The default CLI models a fresh trusted Lua interpreter. It suppresses Lua
+startup hooks and runs Require Lens' own diagnostic code. It does not execute
+the target module, preload loader, custom searcher, native candidate, project
+script or package metadata. It reads paths, filesystem metadata and bounded
+native headers or tool output. A result is static evidence, not proof that an
+application will load the module.
+
+The interpreter path and system inspection tools are trusted inputs. Do not
+point the CLI at a malicious interpreter. Filesystem state can change while an
+inspection is in progress, and static native parsing cannot establish every
+dynamic-loader decision.
+
+## Live API
+
+`docs/library-api.md` describes the cooperative Lua API. Snapshotting reads
+public tables without invoking searchers. Probing and tracing execute
+application-provided callbacks in the current process and have no OS sandbox,
+timeout, cancellation, or child-process cleanup. Use them only in an
+application session you control.
+
+## Reports
+
+Reports can contain paths and, when explicitly requested, arbitrary
+searcher-provided messages. `--redact` masks recognized paths and common
+credential assignments before rendering, but pattern-based redaction cannot
+guarantee removal of every secret in arbitrary text. Review a report before
+sharing it. Require Lens does not send reports or other data over the network.
+
+For security issues, use GitHub's private vulnerability reporting for the
+Require Lens repository when it is enabled. Do not include secrets in a public
+issue.

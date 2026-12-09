@@ -4,8 +4,12 @@ local elf = require("elf")
 local fake = require("fake_platform")
 
 local function header(e_type, machine)
+  local function u16(value)
+    local low, high = value % 256, math.floor(value / 256)
+    return string.char(low, high)
+  end
   return "\127ELF" .. string.char(2, 1, 1, 0) .. string.rep("\0", 8)
-    .. string.pack("<I2I2", e_type or 3, machine or 62)
+    .. u16(e_type or 3) .. u16(machine or 62)
 end
 
 local self_header = header()

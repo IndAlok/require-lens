@@ -20,6 +20,14 @@ local ctx = {
   src = repo .. "/src",
   deps = repo .. "/.deps",
   lua_bin = os.getenv("RL_LUA_BIN"),
+  lua_bins = {
+    ["5.1.5"] = repo .. "/.deps/lua-5.1.5-posix/bin/lua",
+    ["5.2.4"] = repo .. "/.deps/lua-5.2.4-posix/bin/lua",
+    ["5.3.6"] = repo .. "/.deps/lua-5.3.6/bin/lua",
+    ["5.4.8"] = repo .. "/.deps/lua-5.4.8/bin/lua",
+    ["5.5.1"] = repo .. "/.deps/lua-5.5.1/bin/lua",
+    ["luajit-2.1"] = repo .. "/.deps/luajit-2.1/bin/lua",
+  },
 }
 local ok, err = pcall(property.run, pbt, ctx)
 if not ok then

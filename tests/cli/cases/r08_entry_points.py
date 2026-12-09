@@ -38,11 +38,33 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
                 cpath=str(root / "?.so"), cwd=tmp)
     assert proc.returncode == 3, proc.stderr.decode()
     report = parse_json_report(proc)
-    assert report["selected"] == {"stage": "croot", "path": str(root / "demo.so")}
+    assert report["selected"] is None
+    assert report["outcome"] == "uncertain"
+    assert states_by_path(report)[str(root / "demo.so")] == "entrypoint_unconfirmed"
     entry = findings(report)["ENTRY_UNCONFIRMED"]
     assert "luaopen_demo_core" in entry["evidence"]
     assert "all-in-one C searcher" in entry["evidence"]
     subcases.append({"id": "R08.b", "status": "pass", "detail": "root missing submodule entry"})
+
+    root_second = tmp / "root-second"
+    build_c_module(version, FIXTURES / "other_entry.c", root / "demo.so")
+    build_c_module(version, FIXTURES / "demo_core.c", root_second / "demo.so")
+    two_roots = str(root / "?.so") + ";" + str(root_second / "?.so")
+    proc = oracle(version, 'local m=require("demo.core"); print(m.answer)', cwd=tmp,
+                  env_extra={"LUA_PATH": empty_path, "LUA_CPATH": two_roots})
+    assert proc.returncode != 0
+    assert str(root / "demo.so") in proc.stderr.decode()
+    assert str(root_second / "demo.so") not in proc.stderr.decode()
+    proc = lens(version, "demo.core", lua_path=empty_path, cpath=two_roots, cwd=tmp)
+    assert proc.returncode == 3, proc.stderr.decode()
+    report = parse_json_report(proc)
+    states = states_by_path(report)
+    assert report["selected"] is None
+    assert report["outcome"] == "uncertain"
+    assert states[str(root / "demo.so")] == "entrypoint_unconfirmed"
+    assert states[str(root_second / "demo.so")] == "shadowed"
+    subcases.append({"id": "R08.e", "status": "pass",
+                     "detail": "first readable root library stops root-template lookup"})
 
     undef = tmp / "undef"
     build_c_module(version, FIXTURES / "undefined_entry.c", undef / "demo.so")

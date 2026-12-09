@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "share/require-lens/install-manifest.txt"
 BASE_FILES = {
     "bin/require-lens", "share/require-lens/require-lens.lua", "share/require-lens/VERSION",
+    "share/require-lens/diagnostics.lua", "share/require-lens/compile-probe.lua",
+    "share/require-lens/source-deps.lua",
     *("share/doc/require-lens/" + name for name in
       ("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "CHANGELOG.md")),
 }
@@ -83,10 +85,28 @@ def source_files():
             documentation = ROOT / "share/doc/require-lens/docs"
     if not bundle.is_file():
         raise ValueError("run make build before installing")
+    diagnostics = ROOT / "src/diagnostics.lua"
+    if not diagnostics.is_file():
+        diagnostics = ROOT / "share/require-lens/diagnostics.lua"
+    if not diagnostics.is_file():
+        raise ValueError("diagnostics library is missing from the package")
+    compile_probe = ROOT / "src/compile-probe.lua"
+    if not compile_probe.is_file():
+        compile_probe = ROOT / "share/require-lens/compile-probe.lua"
+    if not compile_probe.is_file():
+        raise ValueError("compile-only source helper is missing from the package")
+    source_deps = ROOT / "src/source_deps.lua"
+    if not source_deps.is_file():
+        source_deps = ROOT / "share/require-lens/source-deps.lua"
+    if not source_deps.is_file():
+        raise ValueError("source dependency scanner is missing from the package")
     sources = {
         "bin/require-lens": ROOT / "bin/require-lens",
         "share/require-lens/VERSION": ROOT / "VERSION",
         "share/require-lens/require-lens.lua": bundle,
+        "share/require-lens/diagnostics.lua": diagnostics,
+        "share/require-lens/compile-probe.lua": compile_probe,
+        "share/require-lens/source-deps.lua": source_deps,
     }
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "CHANGELOG.md"):
         sources[f"share/doc/require-lens/{name}"] = ROOT / name
@@ -97,11 +117,14 @@ def source_files():
             relative = TREES[0] + path.relative_to(documentation).as_posix()
             validate_relative(relative)
             sources[relative] = path
-    example = ROOT / "examples/ci/check-module.sh"
-    if example.is_file():
-        relative = TREES[1] + "ci/check-module.sh"
-        validate_relative(relative)
-        sources[relative] = example
+    examples = ROOT / "examples"
+    for path in sorted(examples.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"symbolic link in package source: {path}")
+        if path.is_file():
+            relative = TREES[1] + path.relative_to(examples).as_posix()
+            validate_relative(relative)
+            sources[relative] = path
     return sources
 
 

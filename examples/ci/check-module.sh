@@ -10,6 +10,7 @@
 #   FAIL_ON_UNCERTAIN=1  make exit 3 fail the step
 #   REQUIRE_LENS     Require Lens launcher (default: require-lens on PATH)
 set -uo pipefail
+set -f
 export LC_ALL=C
 
 : "${LUA_BIN:?set LUA_BIN to the stock interpreter under test}"

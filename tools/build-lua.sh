@@ -6,7 +6,7 @@ export LC_ALL=C
 version=$1
 variant=$2
 extra_cflags=${3:-}
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cache_src="$repo/.cache/src/lua-$version"
 dest="$repo/.deps/$variant"
 build_dir="$repo/.deps/build/$variant"
@@ -26,6 +26,18 @@ if [[ "$variant" == *-int32 ]]; then
 fi
 jobs=${JOBS:-2}
 case "$version" in
+  5.1.*)
+    make -C "$build_dir/src" -j"$jobs" all \
+      MYCFLAGS="-DLUA_USE_POSIX -DLUA_USE_DLOPEN ${extra_cflags}" \
+      MYLIBS="-ldl -Wl,-E" >"$build_dir/build.log" 2>&1 || {
+        cat "$build_dir/build.log" >&2; exit 1; }
+    ;;
+  5.2.*)
+    make -C "$build_dir/src" -j"$jobs" all \
+      SYSCFLAGS="-DLUA_USE_POSIX -DLUA_USE_DLOPEN ${extra_cflags}" \
+      SYSLIBS="-ldl -Wl,-E" >"$build_dir/build.log" 2>&1 || {
+        cat "$build_dir/build.log" >&2; exit 1; }
+    ;;
   5.3.*|5.4.*|5.5.*)
     make -C "$build_dir/src" -j"$jobs" all \
       SYSCFLAGS="-DLUA_USE_DLOPEN -DLUA_USE_POSIX ${extra_cflags}" \

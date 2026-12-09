@@ -81,6 +81,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
 
     stat_tools = tmp / "tools-stat"
     stat_tools.mkdir()
+    os.symlink("/usr/bin/timeout", stat_tools / "timeout")
     os.symlink("/usr/bin/readelf", stat_tools / "readelf")
     stat_wrapper = stat_tools / "stat"
     stat_wrapper.write_text("""#!/usr/bin/python3
@@ -88,7 +89,7 @@ import os, sys
 if '--version' in sys.argv:
     print('stat (GNU coreutils) 9.7')
     raise SystemExit(0)
-if any('%f %s' in arg for arg in sys.argv):
+if any('%f|' in arg and '%s|' in arg for arg in sys.argv):
     sys.stdout.write('A' * 5000)
     raise SystemExit(0)
 os.execv('/usr/bin/stat', ['/usr/bin/stat'] + sys.argv[1:])

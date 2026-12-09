@@ -1,5 +1,5 @@
 from pathlib import Path
-from rl_harness import build_c_module, findings, lens, oracle, parse_json_report
+from rl_harness import build_c_module, findings, is_lua51_style, lens, oracle, parse_json_report
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "c"
 
@@ -42,19 +42,25 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     subcases.append({"id": "R07.b", "status": "pass", "detail": "all-in-one demo.so"})
 
     primary = tmp / "hyphen-primary"
-    build_c_module(version, FIXTURES / "hyphen_primary.c", primary / "demo-core.so")
+    old_hyphen = is_lua51_style(version)
+    build_c_module(version,
+                   FIXTURES / ("hyphen_fallback.c" if old_hyphen else "hyphen_primary.c"),
+                   primary / "demo-core.so")
     env = {"LUA_PATH": empty_path, "LUA_CPATH": str(primary / "?.so")}
     proc = oracle(version, 'local m=require("demo-core"); print(m.which())',
                   cwd=tmp, env_extra=env)
     assert proc.returncode == 0, proc.stderr.decode()
-    assert proc.stdout.decode().strip() == "primary"
+    expected = "fallback" if old_hyphen else "primary"
+    expected_symbol = "luaopen_core" if old_hyphen else "luaopen_demo"
+    assert proc.stdout.decode().strip() == expected
     proc = lens(version, "demo-core", lua_path=empty_path,
                 cpath=env["LUA_CPATH"], cwd=tmp)
     assert proc.returncode == 0, proc.stderr.decode()
     report = parse_json_report(proc)
     assert report["selected"] == {"stage": "c", "path": str(primary / "demo-core.so")}
-    assert "luaopen_demo" in findings(report)["C_FILE"]["evidence"]
-    subcases.append({"id": "R07.c", "status": "pass", "detail": "hyphen primary"})
+    assert expected_symbol in findings(report)["C_FILE"]["evidence"]
+    subcases.append({"id": "R07.c", "status": "pass",
+                     "detail": "runtime-specific hyphen entry point"})
 
     fallback = tmp / "hyphen-fallback"
     build_c_module(version, FIXTURES / "hyphen_fallback.c", fallback / "demo-core.so")
@@ -70,5 +76,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert report["selected"] == {"stage": "c", "path": str(fallback / "demo-core.so")}
     c_file = findings(report)["C_FILE"]
     assert "luaopen_core" in c_file["evidence"]
-    assert "compatibility spelling" in c_file["evidence"]
-    subcases.append({"id": "R07.d", "status": "pass", "detail": "hyphen fallback"})
+    if not old_hyphen:
+        assert "compatibility spelling" in c_file["evidence"]
+    subcases.append({"id": "R07.d", "status": "pass",
+                     "detail": "hyphen suffix entry point"})

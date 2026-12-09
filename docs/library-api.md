@@ -1,0 +1,108 @@
+# Live diagnostics API
+
+The standalone Lua library can inspect or trace the package state of an
+initialized application. It is installed at
+`share/require-lens/diagnostics.lua` and is also included in the portable ZIP.
+Load it with `dofile` so it does not add a Require Lens module to the
+application's `package.loaded` table:
+
+```lua
+local rl = dofile("/path/to/require-lens/diagnostics.lua")
+local snapshot = rl.snapshot()
+local probe = rl.probe_searchers("app.module", { include_messages = true })
+```
+
+## Operations
+
+| Function | Behavior |
+| --- | --- |
+| `snapshot(options)` | Reads the public package table, paths, configuration, loaded and preload names and types, and searcher slots. It does not call a searcher or loader. Searcher function kind is `unknown` unless debug metadata is explicitly enabled. |
+| `describe_searchers(options)` | Returns the searcher field, contiguous reachable slots, optional Lua/C function kind and source/line metadata, the first terminating hole, unreachable numeric entries when found, and truncation status. |
+| `probe_searchers(name, options)` | Invokes searchers in order until one returns a loader, errors, or the search limit is reached. It does not invoke the returned loader. |
+| `enable_searcher_trace(options)` | Wraps public searcher slots and records searcher calls and results. |
+| `enable_load_trace(options)` | Also wraps returned loaders, recording their invocation and outcome. Use this when observing actual `require` calls. |
+| `events()` / `trace_status()` | Returns the current trace state. Event tables are copied. |
+| `disable_trace()` | Stops recording and restores wrappers that are still in their original slots. It reports slots or package tables that changed. |
+| `register_adapter(adapter)` / `unregister_adapter(id)` | Explicitly registers or removes an adapter in this process. Registration copies bounded metadata and stores callback references; it does not run callbacks. |
+| `adapters()` | Returns registered adapter metadata and available operation names without running callbacks. |
+| `run_adapter(id, operation, input, options)` | Runs one registered callback only when `options.allow_execution = true`; returns bounded, JSON-compatible output or an explicit error outcome. |
+
+Options are bounded: snapshots default to 4,096 named entries; probes inspect
+up to 256 searchers; traces record up to 4,096 events and observe nesting to a
+depth of 64. Each limit can be adjusted within a hard maximum. Event strings
+are capped at 4,096 bytes. Error and miss text is omitted unless
+`include_messages = true`; custom messages can contain private data.
+
+## Execution and limits
+
+`snapshot` uses raw table access and reports only names, value types and
+truthiness. It does not serialize module values. It observes the public
+`package` table; a runtime registry table or a custom `require` function can
+use different state. A snapshot is only current at the time it is taken.
+Set `include_debug_metadata = true` to call the application's `debug.getinfo`
+and include bounded Lua/C function classification, source and definition-line
+values. This is opt-in because an application can replace `debug.getinfo` with
+its own function. Source paths can identify a project or user account; omit
+this option when sharing snapshots.
+Stock Lua and LuaJIT stop searcher iteration at the first nil slot. Entries
+after that hole are unreachable to stock `require`; the API reports the
+contiguous prefix and checks for such later numeric entries within its scan
+budget.
+
+`probe_searchers` and both trace modes run in the application process. A
+custom searcher or loader can execute arbitrary code, access files, load native
+libraries or start subprocesses. The API does not provide a timeout, sandbox or
+process boundary. Do not probe untrusted searchers. The standalone CLI remains
+a separate static operation and does not invoke this API.
+
+Tracing temporarily replaces function-valued slots in the public
+`package.loaders` or `package.searchers` table. It does not see operations that
+bypass those slots, and a later table replacement can stop observation.
+`disable_trace` restores only wrappers that remain in place; it does not undo
+application changes. Process termination, crashes, nonlocal exits, or code
+that deliberately retains or reinstalls wrappers can prevent restoration.
+Instrumentation also uses protected calls and can affect yield behavior and
+error stack details. It does not change the runtime's searcher order or swallow
+searcher and loader errors. When the nesting limit is reached, deeper calls
+continue normally but are omitted from the trace.
+
+The API currently supports the public package-table conventions of PUC Lua
+5.1–5.5 and LuaJIT 2.1. It is cooperative: the application must explicitly
+load the library and enable tracing. It cannot inspect an unrelated running
+process.
+
+## Adapters
+
+Adapters are registered by application code. Require Lens does not discover or
+load adapters from a project directory. The adapter API version is `1`; an
+adapter has a stable ASCII `id`, a short `label`, optional static `semantics`
+and `limitations`, and one or more callbacks named `identify`, `snapshot`,
+`inspect`, `enrich`, `cache` or `findings`.
+
+```lua
+local adapter = dofile("/trusted/path/my-adapter.lua")
+assert(rl.register_adapter(adapter))
+
+local metadata = rl.adapters() -- passive; callbacks are not called
+local result = assert(rl.run_adapter("my-adapter", "inspect", evidence, {
+  allow_execution = true,
+}))
+```
+
+Each callback receives the caller's `input` value and returns one value. Adapter
+callbacks are application code and can do anything allowed by the process. The
+explicit `allow_execution` option is required on every call. Results and
+declared metadata are copied with raw table iteration, restricted to bounded
+JSON-compatible values, and rejected on cycles or unsupported values. At most
+32 adapters can be registered; each metadata field is capped at 64 KiB, and a
+callback result at 4 MiB. Callback errors are reported; their messages are
+omitted unless `include_messages = true` because they may contain sensitive
+data. This is an in-process API, not a sandbox. The static CLI never loads or
+invokes these adapters. Tables in adapter metadata and results must be
+string-keyed objects or dense, one-based arrays; mixed and sparse tables are
+rejected.
+
+The Fennel example at `examples/adapters/fennel_cache.lua` consumes cache and
+searcher facts supplied by the application. It does not run the Fennel searcher,
+read a cache, or verify the supplied claims. Its tests demonstrate that adapter
+findings remain tied to their stated observation source.

@@ -2,6 +2,9 @@
 -- and one Outcome. Exactly two ABI inference rules live here.
 
 local elf = require("elf")
+local util = require("util")
+local bytecode = require("bytecode")
+local source = require("source")
 
 local M = {}
 
@@ -50,6 +53,47 @@ local function module_label(name)
 end
 M.module_label = module_label
 
+local function quoted_metadata(value)
+  return '"' .. util.json_escape(value) .. '"'
+end
+
+local function metadata_list(values)
+  local items, used = {}, 2
+  for index, value in ipairs(values) do
+    local item = quoted_metadata(value)
+    local added = #item + (#items > 0 and 2 or 0)
+    if used + added > 4096 then
+      items[#items + 1] = '"<truncated>"'
+      return "[" .. table.concat(items, ", ") .. "]"
+    end
+    items[#items + 1] = item
+    used = used + added
+    if index == 64 then break end
+  end
+  return "[" .. table.concat(items, ", ") .. "]"
+end
+
+local function dynamic_metadata_note(parsed)
+  if parsed == nil or not parsed.ok then
+    local reason = parsed and parsed.reason or "backend does not collect ELF dynamic metadata"
+    return " Direct ELF dynamic metadata is unavailable (" .. util.to_display(reason)
+      .. "); dependency paths were not resolved."
+  end
+  if not parsed.has_dynamic then
+    return " The file has no ELF dynamic section, so DT_NEEDED and embedded search-path "
+      .. "metadata were unavailable; dependencies were not resolved."
+  end
+
+  local parts = { "DT_NEEDED=" .. metadata_list(parsed.needed) }
+  if parsed.soname ~= nil then parts[#parts + 1] = "DT_SONAME=" .. quoted_metadata(parsed.soname) end
+  if #parsed.rpath > 0 then parts[#parts + 1] = "DT_RPATH=" .. metadata_list(parsed.rpath) end
+  if #parsed.runpath > 0 then parts[#parts + 1] = "DT_RUNPATH=" .. metadata_list(parsed.runpath) end
+  if parsed.nodeflib then parts[#parts + 1] = "DT_FLAGS_1 includes NODEFLIB" end
+  return " Direct ELF metadata (declarations only; dependency paths are not resolved): "
+    .. table.concat(parts, "; ") .. "."
+end
+M.dynamic_metadata_note = dynamic_metadata_note
+
 local function sort_findings(findings)
   table.sort(findings, function(a, b)
     local ao = CODE_ORDER[a.code] or 99
@@ -86,6 +130,20 @@ local function add_finding(findings, pending_notes, code, confidence, evidence, 
   }
 end
 
+local function empty_source_analysis(status, reason)
+  local result = {
+    status = status,
+    method = "bounded-lexical-scan",
+    complete = false,
+    literal_requires = {},
+    dynamic_calls = 0,
+    unsupported_literals = 0,
+    truncated = false,
+  }
+  if reason ~= nil then result.reason = reason end
+  return result
+end
+
 local inspect_native
 
 -- Diagnose a resolution. `runtime` carries the requested executable, version,
@@ -93,6 +151,8 @@ local inspect_native
 function M.diagnose(ctx, resolution, adapter, runtime)
   runtime = runtime or {}
   local findings = {}
+  local source_analysis = ctx.source_dependencies
+    and empty_source_analysis("not_applicable") or nil
   local limits = {}
   local relevant_limits = {}
   for _, text in ipairs(resolution.limits or {}) do limits[#limits + 1] = text end
@@ -108,7 +168,7 @@ function M.diagnose(ctx, resolution, adapter, runtime)
   end
   if resolution.preload_non_function then
     pending_notes[#pending_notes + 1] = "package.preload['" .. ctx.name
-      .. "'] is a " .. type(ctx.preload[ctx.name]) .. ", not a function; stock require "
+      .. "'] is a " .. type(rawget(ctx.preload, ctx.name)) .. ", not a function; stock require "
       .. "does not treat that value as a loader. "
   end
 
@@ -138,7 +198,8 @@ function M.diagnose(ctx, resolution, adapter, runtime)
   if runtime.init_hook_limit ~= nil then add_limit(runtime.init_hook_limit, false) end
   if resolution.searchers_ok == false then
     add_relevant_limit_finding(
-      "package.searchers does not contain exactly the four stock C searchers; "
+      "package." .. (ctx.profile and ctx.profile.searchers_field or "searchers")
+        .. " does not contain exactly the four stock C searchers; "
         .. "this report models only the four stock searchers.",
       "Run against a stock standalone interpreter without custom searchers, then rerun.")
   end
@@ -202,11 +263,105 @@ function M.diagnose(ctx, resolution, adapter, runtime)
           .. "directory. Stock Lua treats a readable directory as a match and then fails "
           .. "to load it.", action, true)
     elseif stage == "lua" and selected_kind ~= "provisional" then
-      add("LUA_FILE", "observed",
-        "The Lua searcher selects '" .. path .. "'. The file was located only; its syntax, "
-          .. "runtime errors and dependencies were not checked.",
-        "Read that file or run the target interpreter's require to test it; Require Lens "
-          .. "does not execute candidates.", true)
+      local bytecode_result = nil
+      if selected_kind == "selected" then
+        local prefix, read_err
+        if type(adapter.read_prefix) == "function" then
+          prefix, read_err = adapter:read_prefix(path, bytecode.PREFIX_BYTES)
+        else
+          read_err = "the platform adapter does not support bounded bytecode-prefix reads"
+        end
+        if prefix == nil then
+          add_relevant_limit_finding("The selected Lua file '" .. path
+            .. "' could not be checked for bytecode compatibility: " .. tostring(read_err),
+            "Check that the selected file remains a readable regular file, then rerun.")
+        else
+          bytecode_result = bytecode.inspect(prefix, class.size, runtime)
+        end
+      end
+      if bytecode_result == nil then
+        add("LUA_FILE", "observed",
+          "The Lua searcher selects '" .. path .. "'. The file was located only; its syntax, "
+            .. "runtime errors and dependencies were not checked.",
+          "Read that file or run the target interpreter's require to test it; Require Lens "
+            .. "does not execute candidates.", true)
+      elseif bytecode_result.kind == "source" then
+        local source_result
+        if type(adapter.compile_source) == "function" then
+          source_result = adapter:compile_source(path, class.size, runtime.executable,
+            class.identity, ctx.source_dependencies == true)
+        else
+          source_result = { kind = "unavailable", reason = "compile-only source inspection is unavailable" }
+        end
+        if source_result == nil or type(source_result) ~= "table" then
+          source_result = { kind = "unavailable", reason = "compile-only source inspection returned no result" }
+        end
+        if ctx.source_dependencies then
+          if source_result.kind == "ok" and type(source_result.analysis) == "table"
+            and source_result.analysis.status == "partial" then
+            source_analysis = source_result.analysis
+          elseif source_result.kind == "ok" then
+            source_analysis = empty_source_analysis("unavailable",
+              "the packaged dependency scanner could not produce evidence")
+          elseif source_result.kind == "syntax_error" then
+            source_analysis = empty_source_analysis("unavailable",
+              "source compilation failed; dependency scanning was skipped")
+          elseif source_result.kind == "changed" then
+            source_analysis = empty_source_analysis("unavailable",
+              "the source changed during inspection")
+          elseif source_result.kind == "too_large" then
+            source_analysis = empty_source_analysis("unavailable",
+              "the source exceeds the inspection budget")
+          else
+            source_analysis = empty_source_analysis("unavailable",
+              "compile-only dependency analysis was unavailable")
+          end
+        end
+        if source_result.kind == "ok" then
+          add("LUA_FILE", "observed",
+            "The Lua searcher selects '" .. path .. "'. The target runtime's compiler accepted "
+              .. "the source syntax; the resulting chunk was not invoked. Runtime load-time "
+              .. "errors and dependencies were not checked.",
+            "Use an authorized runtime trace to observe module execution and dependencies.", true)
+        elseif source_result.kind == "syntax_error" then
+          proven_failure = true
+          local line = source_result.line and (" at line " .. tostring(source_result.line)) or ""
+          add("LUA_FILE", "observed",
+            "The Lua searcher selects '" .. path .. "', but the target runtime's compiler "
+              .. "rejects this source" .. line .. ". The chunk was not invoked.",
+            "Correct the syntax for this interpreter or select a source file compatible "
+              .. "with the target runtime.", true)
+        elseif source_result.kind == "too_large" then
+          add_relevant_limit_finding("The selected Lua source '" .. path
+            .. "' exceeds the " .. source.MAX_BYTES .. " byte compile-only inspection budget.",
+            "Review the source with the target interpreter or reduce the file size, then rerun.")
+        elseif source_result.kind == "changed" then
+          add_relevant_limit_finding("The selected Lua source '" .. path
+            .. "' changed or could not be read consistently during compile-only inspection.",
+            "Keep the file stable during inspection, then rerun the check.")
+        else
+          add_relevant_limit_finding("Syntax compatibility of the selected Lua source '" .. path
+            .. "' is unknown: " .. tostring(source_result.reason or "the check was unavailable") .. ".",
+            "Inspect it with the target interpreter after resolving the stated inspection limit.")
+        end
+      elseif bytecode_result.kind == "incompatible" then
+        proven_failure = true
+        add("LUA_FILE", "observed",
+          "The Lua searcher selects '" .. path .. "'. " .. bytecode_result.message
+            .. " No module code was executed.",
+          "Regenerate the bytecode for this exact runtime and build, or provide source "
+            .. "instead.", true)
+      elseif bytecode_result.kind == "compatible" then
+        add("LUA_FILE", "observed",
+          "The Lua searcher selects '" .. path .. "'. " .. bytecode_result.message
+            .. " No module code was executed.",
+          "The header matches, but test the full chunk with the target interpreter; "
+            .. "Require Lens does not load it.", true)
+      else
+        add_relevant_limit_finding("Bytecode compatibility of the selected Lua file '" .. path
+          .. "' is unknown: " .. bytecode_result.message,
+          "Inspect the bytecode with the target interpreter or regenerate it from source.")
+      end
     elseif stage == "lua" and class.kind == "regular" then
       add("LUA_FILE", "observed",
         "The provisional Lua candidate '" .. path .. "' is a readable file. It was located "
@@ -224,6 +379,104 @@ function M.diagnose(ctx, resolution, adapter, runtime)
       has_uncertain_finding = has_uncertain_finding or native.uncertain
       unknown_symbols = unknown_symbols or native.unknown_symbols
       if native.proven_failure then proven_failure = true end
+      if stage == "croot" and native.entrypoint_found then
+        selected_kind = "selected"
+        resolution.selected_kind = "selected"
+        resolution.selected = { stage = stage, path = path,
+                                template_index = winner.template_index }
+      end
+    end
+  end
+
+  -- The C root searcher selects the first readable root-library template.
+  -- Missing the requested symbol returns a searcher miss; a dependency may
+  -- still provide that symbol, but later root templates are not tried.
+  if winner == nil and #(resolution.root_candidates or {}) > 0 then
+    local uncertain_before = resolution.first_uninspectable ~= nil
+      or #relevant_limits > 0
+    if uncertain_before then
+      has_uncertain_finding = true
+      local first = resolution.first_uninspectable
+      local detail = first and first.class.limit
+        or relevant_limits[1] or "an earlier candidate could not be inspected"
+      add("INSPECTION_LIMIT", "likely",
+        "A prior search candidate prevents a definite decision about the all-in-one C searcher: "
+          .. detail,
+        "Resolve the earlier inspection limit, then rerun the check.", true)
+    end
+
+    local root_uncertain = uncertain_before
+    local root_stopped = false
+    for _, candidate in ipairs(resolution.root_candidates) do
+      if root_stopped then
+        candidate.state = "shadowed"
+      elseif candidate.class.kind == "dir" then
+        if root_uncertain then
+          candidate.state = "possible"
+          has_uncertain_finding = true
+          add("DIRECTORY_MATCH", "likely",
+            "The all-in-one C searcher may reach directory '" .. candidate.path
+              .. "' after an earlier candidate misses; loading it would fail.",
+            "Replace the directory with the intended native library or adjust cpath.")
+        else
+          candidate.state = "selected"
+          selected_kind = "selected"
+          resolution.selected_kind = "selected"
+          resolution.selected = { stage = "croot", path = candidate.path,
+                                  template_index = candidate.template_index }
+          proven_failure = true
+          add("DIRECTORY_MATCH", "observed",
+            "The all-in-one C searcher would select directory '" .. candidate.path
+              .. "' as a root-library candidate and loading it would fail.",
+            "Replace the directory with the intended native library or adjust cpath.", true)
+        end
+        root_stopped = true
+      elseif candidate.class.kind == "regular" then
+        local prefix = root_uncertain
+          and "possible root-library candidate " or "root-library candidate "
+        local native = inspect_native(ctx, resolution, adapter, runtime, candidate, prefix)
+        for _, item in ipairs(native.findings) do
+          add(item.code, item.confidence, item.evidence, item.action, item.consume_notes)
+        end
+        for _, text in ipairs(native.limits) do add_limit(text, false) end
+        for _, text in ipairs(native.relevant_limits) do add_limit(text, true) end
+        has_uncertain_finding = has_uncertain_finding or native.uncertain
+        unknown_symbols = unknown_symbols or native.unknown_symbols
+        proven_failure = proven_failure or native.proven_failure
+
+        if native.entrypoint_found then
+          if root_uncertain then
+            candidate.state = "possible_selection"
+            has_uncertain_finding = true
+          else
+            candidate.state = "selected"
+            selected_kind = "selected"
+            resolution.selected_kind = "selected"
+            resolution.selected = { stage = "croot", path = candidate.path,
+                                    template_index = candidate.template_index }
+          end
+          root_stopped = true
+        elseif native.proven_failure then
+          if root_uncertain then
+            candidate.state = "possible"
+            has_uncertain_finding = true
+          else
+            candidate.state = "selected"
+            selected_kind = "selected"
+            resolution.selected_kind = "selected"
+            resolution.selected = { stage = "croot", path = candidate.path,
+                                    template_index = candidate.template_index }
+          end
+          root_stopped = true
+        else
+          candidate.state = root_uncertain and "possible" or "entrypoint_unconfirmed"
+          root_uncertain = true
+          has_uncertain_finding = true
+        end
+      end
+    end
+    if selected_kind == "candidate_unconfirmed" then
+      has_uncertain_finding = true
     end
   end
 
@@ -253,6 +506,9 @@ function M.diagnose(ctx, resolution, adapter, runtime)
     selection_for_outcome = "established"
   elseif selected_kind == "provisional" then
     selection_for_outcome = "provisional"
+  elseif selected_kind == "candidate_unconfirmed" and proven_failure
+    and not has_uncertain_finding and not unknown_symbols then
+    selection_for_outcome = "established"
   end
 
   local outcome = M.outcome_of({
@@ -265,11 +521,16 @@ function M.diagnose(ctx, resolution, adapter, runtime)
   })
 
   local report = {
-    schema_version = 1,
+    schema_version = ctx.source_dependencies and 2 or 1,
     module = ctx.name,
     runtime = {
       executable = ctx.executable or runtime.executable or "",
       version = ctx.version,
+      runtime_name = runtime.runtime_name or ctx.version,
+      family = runtime.family or "PUC Lua",
+      implementation = runtime.implementation or "PUC Lua",
+      integer_representation = runtime.integer_representation or "unknown",
+      searchers_field = runtime.searchers_field or "searchers",
       model = "fresh-stock",
       init_suppressed = runtime.init_suppressed or {},
     },
@@ -280,6 +541,7 @@ function M.diagnose(ctx, resolution, adapter, runtime)
     limits = limits,
     primary = primary and primary.code or nil,
   }
+  if ctx.source_dependencies then report.source_analysis = source_analysis end
   if resolution.selected ~= nil then
     report.selected = { stage = resolution.selected.stage, path = resolution.selected.path }
   end
@@ -296,6 +558,7 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
   local result = {
     findings = {}, limits = {}, relevant_limits = {},
     uncertain = false, unknown_symbols = false, proven_failure = false,
+    entrypoint_found = false,
   }
   local path = winner.path
   local stage = winner.stage
@@ -333,6 +596,7 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
         entry = resolution.fallback_entry_point
       end
       if entry then
+        result.entrypoint_found = true
         finding("C_FILE", "observed",
           "The " .. prefix .. "'" .. path .. "' lists " .. entry
             .. " in its " .. table_name .. ". Loader behavior was not exercised.",
@@ -455,9 +719,15 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
     return result
   end
 
+  local dynamic_note = ""
+  if adapter.readelf_dynamic ~= nil then
+    dynamic_note = dynamic_metadata_note(elf.parse_dynamic(adapter:readelf_dynamic(path)))
+  end
+
   local entry = elf.find_entry(parsed.rows, resolution.entry_point,
     resolution.fallback_entry_point)
   if entry.status == "ok" then
+    result.entrypoint_found = true
     local note = ""
     if entry.entry == resolution.fallback_entry_point
       and resolution.fallback_entry_point ~= nil then
@@ -468,7 +738,7 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
     finding("C_FILE", "observed",
       "The " .. prefix .. "'" .. path .. "' exports " .. entry.entry .. " (" .. searcher
         .. "). The file has a matching ELF header and type ET_DYN; ET_DYN alone does not "
-        .. "prove that it loads." .. note,
+        .. "prove that it loads." .. note .. dynamic_note,
       "Use this path to identify the active install tree. 'located' is a static "
         .. "preflight result; no module code was run.", true)
   else
@@ -492,16 +762,18 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
         .. " only as an undefined symbol in its own dynamic table. A dependency could "
         .. "supply it at run time, so the entry point is not established."
     elseif stage == "croot" then
-      detail = "The " .. prefix .. "'" .. path .. "' is the root library selected by the "
-        .. "all-in-one C searcher, but it does not export " .. entry.entry
+      detail = "The " .. prefix .. "'" .. path .. "' is a root-library candidate for the "
+        .. "all-in-one C searcher, but its own dynamic symbol table does not establish "
+        .. entry.entry
         .. " for the requested submodule. A root library is only a match when it "
-        .. "provides the full submodule entry point. If lookup fails, the final stock searcher reports a miss."
+        .. "provides the full submodule entry point. The searcher may still find a "
+        .. "dependency-provided symbol; otherwise it returns a miss and later searchers run."
     else
       detail = "The " .. prefix .. "'" .. path .. "' does not export " .. entry.entry
         .. " in its own dynamic symbol table. The direct C searcher stops at this candidate. The symbol may be supplied "
         .. "by a dependency at run time; this file's own table does not establish it."
     end
-    finding("ENTRY_UNCONFIRMED", "likely", detail,
+    finding("ENTRY_UNCONFIRMED", "likely", detail .. dynamic_note,
       "Check the module's build and exported entry points for " .. ctx.version
         .. "; do not infer a header version from this alone.", true)
   end
