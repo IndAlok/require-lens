@@ -307,6 +307,117 @@ return function(T, eq)
     assert(ok, err)
   end)
 
+  T.test("U47 snapshot comparison reports bounded and stable package changes", function()
+    local special_name = module_name .. "/nested~value"
+    with_package(function(ctx)
+      local original_path = rawget(ctx.package, "path")
+      rawset(ctx.loaded, module_name, nil)
+      rawset(ctx.loaded, special_name, nil)
+      local before = diagnostics.snapshot()
+      rawset(ctx.package, "path", original_path .. ":/tmp/require-lens-compare")
+      rawset(ctx.loaded, module_name, false)
+      rawset(ctx.loaded, special_name, false)
+      local after = diagnostics.snapshot()
+
+      local report = assert(diagnostics.compare_snapshots(before, after, {
+        include_values = true,
+      }))
+      eq(report.operation, "compare-snapshots")
+      eq(report.outcome, "different")
+      local path_change, loaded_change, escaped_name_change
+      for _, item in ipairs(report.changes) do
+        if item.path == "/package/path" then path_change = item end
+        if item.path == "/package/loaded/" .. module_name then loaded_change = item end
+        if item.path == "/package/loaded/" .. module_name .. "~1nested~0value" then
+          escaped_name_change = item
+        end
+      end
+      assert(path_change ~= nil)
+      eq(path_change.before, original_path)
+      eq(path_change.after, original_path .. ":/tmp/require-lens-compare")
+      assert(loaded_change ~= nil)
+      eq(loaded_change.state, "added")
+      eq(loaded_change.value_type, "boolean")
+      eq(loaded_change.truthy, false)
+      assert(escaped_name_change ~= nil)
+      eq(escaped_name_change.truthy, false)
+
+      local private_by_default = assert(diagnostics.compare_snapshots(before, after))
+      for _, item in ipairs(private_by_default.changes) do
+        if item.path == "/package/path" then
+          eq(item.before, nil)
+          eq(item.after, nil)
+          assert(item.before_length > 0 and item.after_length > 0)
+        end
+      end
+
+      local limited = assert(diagnostics.compare_snapshots(before, after, {
+        change_limit = 1,
+      }))
+      eq(limited.outcome, "incomplete")
+      eq(limited.truncated, true)
+      local entries_limited = assert(diagnostics.compare_snapshots(before, after, {
+        entry_limit = 1,
+      }))
+      eq(entries_limited.outcome, "incomplete")
+      eq(entries_limited.truncated, true)
+      local identical = assert(diagnostics.compare_snapshots(after, after))
+      eq(identical.outcome, "identical")
+
+      rawset(ctx.package, "path", original_path .. string.rep("x", 4097))
+      local long_value = diagnostics.snapshot()
+      local bounded_values = assert(diagnostics.compare_snapshots(after, long_value, {
+        include_values = true,
+      }))
+      local bounded_path
+      for _, item in ipairs(bounded_values.changes) do
+        if item.path == "/package/path" then bounded_path = item end
+      end
+      assert(bounded_path ~= nil)
+      eq(#bounded_path.after, 4096)
+      eq(bounded_path.after_truncated, true)
+
+      local unavailable_a = diagnostics.snapshot()
+      unavailable_a.package = { available = false }
+      local unavailable_b = diagnostics.snapshot()
+      unavailable_b.package = { available = false }
+      local same_unavailable = assert(diagnostics.compare_snapshots(
+        unavailable_a, unavailable_b))
+      eq(same_unavailable.outcome, "identical")
+      local availability_changed = assert(diagnostics.compare_snapshots(
+        unavailable_a, after))
+      eq(availability_changed.outcome, "incomplete")
+      eq(availability_changed.truncated, true)
+
+      local malformed = diagnostics.snapshot()
+      local entries = malformed.package.searchers.entries
+      malformed.package.searchers.entries = {
+        [1] = entries[1], [3] = { index = 3, value_type = "function" },
+      }
+      local incomplete = assert(diagnostics.compare_snapshots(after, malformed))
+      eq(incomplete.outcome, "incomplete")
+      eq(incomplete.truncated, true)
+
+      local malformed_names = diagnostics.snapshot()
+      malformed_names.package.loaded = {
+        { name = module_name, value_type = "boolean", truthy = false },
+        ["unexpected"] = { name = special_name, value_type = "boolean", truthy = false },
+      }
+      local names_incomplete = assert(diagnostics.compare_snapshots(after, malformed_names))
+      eq(names_incomplete.outcome, "incomplete")
+      eq(names_incomplete.truncated, true)
+
+      local metamethod_calls = 0
+      local invalid = setmetatable({}, {
+        __index = function() metamethod_calls = metamethod_calls + 1 end,
+      })
+      local rejected = diagnostics.compare_snapshots(invalid, after)
+      eq(rejected, nil)
+      eq(metamethod_calls, 0)
+      rawset(ctx.package, "path", original_path)
+    end, { special_name })
+  end)
+
   T.test("U24 full trace records nested require calls", function()
     local outer_name = module_name .. ".outer"
     local inner_name = module_name .. ".inner"

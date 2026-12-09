@@ -17,6 +17,7 @@ local probe = rl.probe_searchers("app.module", { include_messages = true })
 | Function | Behavior |
 | --- | --- |
 | `snapshot(options)` | Reads the public package table, paths, configuration, loaded and preload names and types, and searcher slots. It does not call a searcher or loader. Searcher function kind is `unknown` unless debug metadata is explicitly enabled. |
+| `compare_snapshots(left, right, options)` | Compares two snapshots from this API and reports changed fields with bounded JSON Pointer paths. Changed strings are omitted unless `include_values = true`. |
 | `describe_searchers(options)` | Returns the searcher field, contiguous reachable slots, optional Lua/C function kind and source/line metadata, the first terminating hole, unreachable numeric entries when found, and truncation status. |
 | `probe_searchers(name, options)` | Invokes searchers in order until one returns a loader, errors, or the search limit is reached. It does not invoke the returned loader. |
 | `enable_searcher_trace(options)` | Wraps public searcher slots and records searcher calls and results. |
@@ -35,6 +36,17 @@ are capped at 4,096 bytes each and 1 MiB per loaded/preload table. Oversized
 names are omitted and mark the snapshot as truncated. Event strings are capped
 at 4,096 bytes. Error and miss text is omitted unless `include_messages = true`;
 custom messages can contain private data.
+
+Snapshot comparison defaults to 4,096 changes and examines at most 4,096 entries
+from each snapshot list. Both limits can be raised to 100,000. Its outcome is
+`identical`, `different`, or `incomplete`. An incomplete result means a source
+snapshot was truncated, its lists were malformed, package state was unavailable
+on only one side, or a comparison bound was reached. Two snapshots that both
+report an unavailable public `package` table can compare as identical. Module
+names appear in change paths. The comparison covers runtime identity, public
+package paths, searcher metadata, and loaded/preloaded module state; it cannot
+compare process CWD, environment values, native loader state, or adapter-specific
+semantics. Treat comparison results as private diagnostic data.
 
 ## Execution and limits
 

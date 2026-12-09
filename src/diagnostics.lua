@@ -10,8 +10,10 @@ local sort = table.sort
 local ipairs_values = ipairs
 local unpack_values = table.unpack or unpack
 local math_floor = math.floor
+local math_max = math.max
 local math_huge = math.huge
 local string_sub = string.sub
+local string_gsub = string.gsub
 local string_byte = string.byte
 local debug_table = rawget_value(globals, "debug")
 local debug_getinfo = type_value(debug_table) == "table"
@@ -19,6 +21,7 @@ local debug_getinfo = type_value(debug_table) == "table"
 local pack_select = select
 local protected_call = pcall
 local raise = error
+local tostring_value = tostring
 
 local M = { API_VERSION = 1 }
 local ADAPTER_API_VERSION = 1
@@ -26,6 +29,7 @@ local ADAPTER_LIMIT = 32
 local SNAPSHOT_STRING_LIMIT = 65536
 local SNAPSHOT_NAME_LIMIT = 4096
 local SNAPSHOT_NAME_BYTES = 1024 * 1024
+local SNAPSHOT_DIFF_STRING_LIMIT = 4096
 local ADAPTER_CALLBACKS = {
   "identify", "snapshot", "inspect", "enrich", "cache", "findings",
 }
@@ -395,6 +399,236 @@ function M.snapshot(options)
     or path_truncated or cpath_truncated or config_truncated
     or version_truncated or implementation_truncated
   return state
+end
+
+local function pointer_component(value)
+  return string_gsub(string_gsub(value, "~", "~0"), "/", "~1")
+end
+
+local function bounded_array_length(value, limit)
+  if type_value(value) ~= "table" then return 0, true end
+  for index = 1, limit do
+    if rawget_value(value, index) == nil then
+      local key, scanned = next_value(value), 0
+      while key ~= nil and scanned < limit do
+        scanned = scanned + 1
+        if type_value(key) ~= "number" or key < 1 or key >= index
+          or key ~= math_floor(key) then
+          return index - 1, true
+        end
+        key = next_value(value, key)
+      end
+      return index - 1, key ~= nil
+    end
+  end
+  local key, scanned = next_value(value), 0
+  while key ~= nil and scanned < limit do
+    scanned = scanned + 1
+    if type_value(key) ~= "number" or key < 1 or key > limit
+      or key ~= math_floor(key) then
+      return limit, true
+    end
+    key = next_value(value, key)
+  end
+  return limit, key ~= nil
+end
+
+function M.compare_snapshots(left, right, options)
+  local function valid_snapshot(value)
+    return type_value(value) == "table"
+      and rawget_value(value, "schema_version") == 1
+      and rawget_value(value, "observation") == "cooperative-live"
+      and type_value(rawget_value(value, "runtime")) == "table"
+      and type_value(rawget_value(value, "package")) == "table"
+  end
+  if not valid_snapshot(left) or not valid_snapshot(right) then
+    return nil, "both inputs must be schema v1 cooperative-live snapshots"
+  end
+
+  local entry_limit = bounded_integer(field_options(options, "entry_limit"), 4096, 100000)
+  local change_limit = bounded_integer(field_options(options, "change_limit"), 4096, 100000)
+  local include_values = field_options(options, "include_values") == true
+  local report = {
+    schema_version = 1,
+    operation = "compare-snapshots",
+    outcome = "identical",
+    left_runtime = nil,
+    right_runtime = nil,
+    changes = {},
+    truncated = false,
+    values_included = include_values,
+    limits = { entry_limit = entry_limit, change_limit = change_limit },
+  }
+  local left_runtime = rawget_value(rawget_value(left, "runtime"), "implementation")
+  local right_runtime = rawget_value(rawget_value(right, "runtime"), "implementation")
+  if type_value(left_runtime) == "string" then
+    report.left_runtime = string_sub(left_runtime, 1, 256)
+  end
+  if type_value(right_runtime) == "string" then
+    report.right_runtime = string_sub(right_runtime, 1, 256)
+  end
+  local left_limits = rawget_value(left, "limits")
+  local right_limits = rawget_value(right, "limits")
+  report.truncated = (type_value(left_limits) == "table"
+      and rawget_value(left_limits, "truncated") == true)
+    or (type_value(right_limits) == "table"
+      and rawget_value(right_limits, "truncated") == true)
+
+  local function add(path, before, after)
+    if before == after then return end
+    if #report.changes >= change_limit then
+      report.truncated = true
+      return
+    end
+    local before_type, after_type = type_value(before), type_value(after)
+    local item = {
+      path = path,
+      state = before == nil and "added" or (after == nil and "removed" or "changed"),
+      before_type = before_type,
+      after_type = after_type,
+    }
+    local function copy_side(prefix, value, value_type)
+      if value_type == "string" then
+        item[prefix .. "_length"] = #value
+        if include_values then
+          item[prefix] = string_sub(value, 1, SNAPSHOT_DIFF_STRING_LIMIT)
+          if #value > SNAPSHOT_DIFF_STRING_LIMIT then item[prefix .. "_truncated"] = true end
+        end
+      elseif value_type == "boolean" or value_type == "number" then
+        item[prefix] = value
+      end
+    end
+    if before ~= nil then copy_side("before", before, before_type) end
+    if after ~= nil then copy_side("after", after, after_type) end
+    report.changes[#report.changes + 1] = item
+  end
+
+  local function compare_fields(path, before, after, fields)
+    if type_value(before) ~= "table" or type_value(after) ~= "table" then
+      report.truncated = true
+      return
+    end
+    for _, field in ipairs_values(fields) do
+      add(path .. "/" .. pointer_component(field),
+        rawget_value(before, field), rawget_value(after, field))
+    end
+  end
+
+  compare_fields("/runtime", rawget_value(left, "runtime"),
+    rawget_value(right, "runtime"), {
+      "version", "version_type", "version_truncated", "implementation",
+      "implementation_truncated",
+    })
+
+  local left_package = rawget_value(left, "package")
+  local right_package = rawget_value(right, "package")
+  local left_available = rawget_value(left_package, "available")
+  local right_available = rawget_value(right_package, "available")
+  compare_fields("/package", left_package, right_package, { "available" })
+  if type_value(left_available) ~= "boolean" or type_value(right_available) ~= "boolean"
+    or left_available ~= right_available then
+    report.truncated = true
+  elseif left_available then
+    compare_fields("/package", left_package, right_package, {
+      "path", "path_type", "path_truncated", "cpath", "cpath_type",
+      "cpath_truncated", "config", "config_type", "config_truncated",
+    })
+    local left_searchers = rawget_value(left_package, "searchers")
+    local right_searchers = rawget_value(right_package, "searchers")
+    compare_fields("/package/searchers", left_searchers, right_searchers, {
+      "field", "length", "truncated", "terminated_at", "unreachable_entries",
+      "tail_scan_truncated",
+    })
+    local left_searcher_entries = type_value(left_searchers) == "table"
+      and rawget_value(left_searchers, "entries") or nil
+    local right_searcher_entries = type_value(right_searchers) == "table"
+      and rawget_value(right_searchers, "entries") or nil
+    local left_searcher_count, left_searchers_truncated = bounded_array_length(
+      left_searcher_entries, entry_limit)
+    local right_searcher_count, right_searchers_truncated = bounded_array_length(
+      right_searcher_entries, entry_limit)
+    report.truncated = report.truncated or left_searchers_truncated
+      or right_searchers_truncated
+    local searcher_count = math_max(left_searcher_count, right_searcher_count)
+    local searcher_fields = {
+      "index", "value_type", "is_hole", "reachable", "function_kind", "source",
+      "source_truncated", "definition_line",
+    }
+    for index = 1, searcher_count do
+      local before = rawget_value(left_searcher_entries, index)
+      local after = rawget_value(right_searcher_entries, index)
+      local path = "/package/searchers/entries/" .. tostring_value(index - 1)
+      if type_value(before) == "table" and type_value(after) == "table" then
+        compare_fields(path, before, after, searcher_fields)
+      else
+        local before_type = type_value(before) == "table"
+          and rawget_value(before, "value_type") or nil
+        local after_type = type_value(after) == "table"
+          and rawget_value(after, "value_type") or nil
+        add(path .. "/value_type", before_type, after_type)
+      end
+    end
+
+    local function named_map(entries)
+      local map, bytes = {}, 0
+      local count, was_truncated = bounded_array_length(entries, entry_limit)
+      for index = 1, count do
+        local entry = rawget_value(entries, index)
+        local name = type_value(entry) == "table" and rawget_value(entry, "name") or nil
+        if type_value(name) ~= "string" or #name > SNAPSHOT_NAME_LIMIT
+          or bytes + #name > SNAPSHOT_NAME_BYTES or map[name] ~= nil then
+          was_truncated = true
+          break
+        end
+        bytes = bytes + #name
+        map[name] = entry
+      end
+      return map, was_truncated
+    end
+
+    local function compare_named(label)
+      local before_map, before_truncated = named_map(rawget_value(left_package, label))
+      local after_map, after_truncated = named_map(rawget_value(right_package, label))
+      report.truncated = report.truncated or before_truncated or after_truncated
+      local names, seen = {}, {}
+      for name in next_value, before_map do
+        names[#names + 1] = name
+        seen[name] = true
+      end
+      for name in next_value, after_map do
+        if not seen[name] then names[#names + 1] = name end
+      end
+      sort(names)
+      for _, name in ipairs_values(names) do
+        local before = before_map[name]
+        local after = after_map[name]
+        local path = "/package/" .. label .. "/" .. pointer_component(name)
+        if before == nil or after == nil then
+          local item = {
+            path = path,
+            state = before == nil and "added" or "removed",
+          }
+          local entry = before or after
+          item.value_type = rawget_value(entry, "value_type")
+          item.truthy = rawget_value(entry, "truthy")
+          if #report.changes >= change_limit then
+            report.truncated = true
+            break
+          end
+          report.changes[#report.changes + 1] = item
+        else
+          compare_fields(path, before, after, { "value_type", "truthy" })
+        end
+      end
+    end
+    compare_named("loaded")
+    compare_named("preload")
+  end
+
+  report.outcome = report.truncated and "incomplete"
+    or (#report.changes == 0 and "identical" or "different")
+  report.limits.truncated = report.truncated
+  return report
 end
 
 function M.describe_searchers(options)
