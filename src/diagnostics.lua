@@ -7,6 +7,7 @@ local rawset_value = rawset
 local next_value = next
 local type_value = type
 local sort = table.sort
+local table_concat = table.concat
 local ipairs_values = ipairs
 local unpack_values = table.unpack or unpack
 local math_floor = math.floor
@@ -22,8 +23,17 @@ local pack_select = select
 local protected_call = pcall
 local raise = error
 local tostring_value = tostring
+local string_format = string.format
+local string_char = string.char
+local number_value = tonumber
+local setmetatable_value = setmetatable
+local decimal_separator = string_sub(string_format("%.1f", 1.5), 2, -2)
+local math_type = type_value(math) == "table" and rawget_value(math, "type") or nil
 
 local M = { API_VERSION = 1 }
+local JSON_NULL = {}
+local JSON_ARRAYS = setmetatable_value({}, { __mode = "k" })
+M.null = JSON_NULL
 local ADAPTER_API_VERSION = 1
 local ADAPTER_LIMIT = 32
 local SNAPSHOT_STRING_LIMIT = 65536
@@ -37,7 +47,18 @@ local ADAPTER_CALLBACKS = {
 local registered_adapters = {}
 local adapter_count = 0
 
+local function json_array(value)
+  local result = value
+  if result == nil then result = {} end
+  if type_value(result) ~= "table" then return nil end
+  JSON_ARRAYS[result] = true
+  return result
+end
+
+M.array = json_array
+
 local function json_copy(value, state, depth)
+  if value == JSON_NULL then return JSON_NULL end
   local value_type = type_value(value)
   if value == nil or value_type == "boolean" then return value end
   if value_type == "string" then
@@ -58,7 +79,8 @@ local function json_copy(value, state, depth)
   if state.seen[value] then return nil, "cyclic table" end
   state.nodes = state.nodes + 1
   state.seen[value] = true
-  local result = {}
+  local array_hint = JSON_ARRAYS[value] == true
+  local result = array_hint and json_array() or {}
   local key_kind, numeric_count, max_numeric = nil, 0, 0
   local key, child = next_value(value)
   while key ~= nil do
@@ -104,6 +126,10 @@ local function json_copy(value, state, depth)
   if numeric_count > 0 and max_numeric ~= numeric_count then
     return nil, "sparse array"
   end
+  if array_hint and key_kind == "string" then
+    return nil, "array contains object keys"
+  end
+  if numeric_count > 0 then JSON_ARRAYS[result] = true end
   return result
 end
 
@@ -131,9 +157,9 @@ local function valid_adapter_id(id)
 end
 
 local function adapter_listing()
-  local result = {}
+  local result = json_array()
   for id, record in next_value, registered_adapters do
-    local operations = {}
+    local operations = json_array()
     for _, operation in ipairs_values(ADAPTER_CALLBACKS) do
       if record.callbacks[operation] ~= nil then
         operations[#operations + 1] = operation
@@ -171,6 +197,422 @@ local function bounded_integer(value, fallback, maximum)
   value = math_floor(value)
   if value > maximum then return maximum end
   return value
+end
+
+local function continuation(byte)
+  return byte ~= nil and byte >= 128 and byte <= 191
+end
+
+local function valid_utf8(value)
+  local index = 1
+  while index <= #value do
+    local first = string_byte(value, index)
+    if first < 128 then
+      index = index + 1
+    elseif first >= 194 and first <= 223 then
+      if not continuation(string_byte(value, index + 1)) then return false end
+      index = index + 2
+    elseif first == 224 then
+      local second, third = string_byte(value, index + 1), string_byte(value, index + 2)
+      if second == nil or second < 160 or second > 191 or not continuation(third) then
+        return false
+      end
+      index = index + 3
+    elseif (first >= 225 and first <= 236) or (first >= 238 and first <= 239) then
+      if not continuation(string_byte(value, index + 1))
+        or not continuation(string_byte(value, index + 2)) then return false end
+      index = index + 3
+    elseif first == 237 then
+      local second, third = string_byte(value, index + 1), string_byte(value, index + 2)
+      if second == nil or second < 128 or second > 159 or not continuation(third) then
+        return false
+      end
+      index = index + 3
+    elseif first == 240 then
+      local second = string_byte(value, index + 1)
+      if second == nil or second < 144 or second > 191
+        or not continuation(string_byte(value, index + 2))
+        or not continuation(string_byte(value, index + 3)) then return false end
+      index = index + 4
+    elseif first >= 241 and first <= 243 then
+      if not continuation(string_byte(value, index + 1))
+        or not continuation(string_byte(value, index + 2))
+        or not continuation(string_byte(value, index + 3)) then return false end
+      index = index + 4
+    elseif first == 244 then
+      local second = string_byte(value, index + 1)
+      if second == nil or second < 128 or second > 143
+        or not continuation(string_byte(value, index + 2))
+        or not continuation(string_byte(value, index + 3)) then return false end
+      index = index + 4
+    else
+      return false
+    end
+  end
+  return true
+end
+
+local function utf8_codepoint(value)
+  if value <= 127 then return string_char(value) end
+  if value <= 2047 then
+    return string_char(192 + math_floor(value / 64), 128 + value % 64)
+  end
+  if value <= 65535 then
+    return string_char(224 + math_floor(value / 4096),
+      128 + math_floor(value / 64) % 64, 128 + value % 64)
+  end
+  return string_char(240 + math_floor(value / 262144),
+    128 + math_floor(value / 4096) % 64,
+    128 + math_floor(value / 64) % 64, 128 + value % 64)
+end
+
+local function json_limits(options)
+  return {
+    string_limit = bounded_integer(field_options(options, "string_limit"), 65536, 1024 * 1024),
+    byte_limit = bounded_integer(field_options(options, "byte_limit"), 8 * 1024 * 1024,
+      32 * 1024 * 1024),
+    node_limit = bounded_integer(field_options(options, "node_limit"), 10000, 100000),
+    depth_limit = bounded_integer(field_options(options, "depth_limit"), 32, 64),
+    entry_limit = bounded_integer(field_options(options, "entry_limit"), 100000, 1000000),
+    index_limit = bounded_integer(field_options(options, "entry_limit"), 100000, 1000000),
+  }
+end
+
+local function append_json(out, state, value)
+  state.output_bytes = state.output_bytes + #value
+  if state.output_bytes > state.output_limit then return false end
+  out[#out + 1] = value
+  return true
+end
+
+local function quote_json(value, out, state)
+  if not valid_utf8(value) then return false, "string is not valid UTF-8" end
+  if not append_json(out, state, '"') then return false, "JSON output limit exceeded" end
+  local replacements = {
+    [8] = "\\b", [9] = "\\t", [10] = "\\n", [12] = "\\f", [13] = "\\r",
+  }
+  for index = 1, #value do
+    local byte = string_byte(value, index)
+    local piece
+    if byte == 34 then piece = '\\"'
+    elseif byte == 92 then piece = "\\\\"
+    elseif replacements[byte] ~= nil then piece = replacements[byte]
+    elseif byte < 32 then piece = "\\u00" .. string_format("%02x", byte)
+    else piece = string_sub(value, index, index) end
+    if not append_json(out, state, piece) then return false, "JSON output limit exceeded" end
+  end
+  if not append_json(out, state, '"') then return false, "JSON output limit exceeded" end
+  return true
+end
+
+local function encode_json_value(value, out, state, depth)
+  if value == JSON_NULL then
+    if not append_json(out, state, "null") then return false, "JSON output limit exceeded" end
+  elseif value == nil then
+    return false, "nil is not a JSON value"
+  elseif type_value(value) == "boolean" then
+    if not append_json(out, state, value and "true" or "false") then
+      return false, "JSON output limit exceeded"
+    end
+  elseif type_value(value) == "number" then
+    if value ~= value or value == math_huge or value == -math_huge then
+      return false, "non-finite number"
+    end
+    local encoded = math_type ~= nil and math_type(value) == "integer"
+      and string_format("%d", value) or string_format("%.17g", value)
+    if decimal_separator ~= "." then
+      encoded = string_gsub(encoded, decimal_separator, ".")
+    end
+    if not append_json(out, state, encoded) then return false, "JSON output limit exceeded" end
+  elseif type_value(value) == "string" then
+    return quote_json(value, out, state)
+  elseif type_value(value) == "table" then
+    if depth >= state.depth_limit then return false, "nesting limit exceeded" end
+    state.nodes = state.nodes + 1
+    if state.nodes > state.node_limit then return false, "node limit exceeded" end
+    local keys, kind, numeric_count, maximum = {}, nil, 0, 0
+    local array_hint = JSON_ARRAYS[value] == true
+    local key = next_value(value)
+    while key ~= nil do
+      state.entries = state.entries + 1
+      if state.entries > state.entry_limit then return false, "entry limit exceeded" end
+      local key_type = type_value(key)
+      if key_type == "string" then
+        if kind == "number" then return false, "mixed table key types" end
+        kind = "string"
+        if #key > state.string_limit or not valid_utf8(key) then
+          return false, "object key is invalid or exceeds the string limit"
+        end
+        keys[#keys + 1] = key
+      elseif key_type == "number" and key >= 1 and key <= state.index_limit
+        and key == math_floor(key) and key ~= math_huge then
+        if kind == "string" then return false, "mixed table key types" end
+        kind = "number"
+        numeric_count = numeric_count + 1
+        if key > maximum then maximum = key end
+      else
+        return false, "unsupported table key type"
+      end
+      key = next_value(value, key)
+    end
+    if kind == "number" and maximum ~= numeric_count then return false, "sparse array" end
+    if array_hint and kind == "string" then return false, "array contains object keys" end
+    local is_array = kind == "number" or array_hint
+    if not append_json(out, state, is_array and "[" or "{") then
+      return false, "JSON output limit exceeded"
+    end
+    if is_array then
+      for index = 1, maximum do
+        if index > 1 and not append_json(out, state, ",") then
+          return false, "JSON output limit exceeded"
+        end
+        local ok, err = encode_json_value(rawget_value(value, index), out, state, depth + 1)
+        if not ok then return false, err end
+      end
+      if not append_json(out, state, "]") then return false, "JSON output limit exceeded" end
+    else
+      sort(keys)
+      for index, name in ipairs_values(keys) do
+        if index > 1 and not append_json(out, state, ",") then
+          return false, "JSON output limit exceeded"
+        end
+        local ok, err = quote_json(name, out, state)
+        if not ok then return false, err end
+        if not append_json(out, state, ":") then return false, "JSON output limit exceeded" end
+        ok, err = encode_json_value(rawget_value(value, name), out, state, depth + 1)
+        if not ok then return false, err end
+      end
+      if not append_json(out, state, "}") then return false, "JSON output limit exceeded" end
+    end
+  else
+    return false, "unsupported value type: " .. type_value(value)
+  end
+  return true
+end
+
+function M.encode_json(value, options)
+  if value == nil then return nil, "nil is not a JSON value" end
+  local limits = json_limits(options)
+  local copied, err = json_copy(value, {
+    seen = {}, nodes = 0, node_limit = limits.node_limit,
+    depth_limit = limits.depth_limit, entries = 0, entry_limit = limits.entry_limit,
+    index_limit = limits.index_limit, bytes = 0, byte_limit = limits.byte_limit,
+    string_limit = limits.string_limit,
+  }, 0)
+  if err ~= nil then return nil, err end
+  local out = {}
+  local state = {
+    output_bytes = 0, output_limit = limits.byte_limit, nodes = 0,
+    entries = 0,
+    node_limit = limits.node_limit, entry_limit = limits.entry_limit,
+    index_limit = limits.index_limit, string_limit = limits.string_limit,
+    depth_limit = limits.depth_limit,
+  }
+  local ok, encode_error = encode_json_value(copied, out, state, 0)
+  if not ok then return nil, encode_error end
+  return table_concat(out)
+end
+
+local function parse_json(text, options)
+  if type_value(text) ~= "string" then return nil, "JSON input must be a string" end
+  local limits = json_limits(options)
+  if #text > limits.byte_limit then return nil, "JSON input limit exceeded" end
+  local index, nodes, entries = 1, 0, 0
+
+  local function skip_space()
+    while index <= #text do
+      local byte = string_byte(text, index)
+      if byte == 32 or byte == 9 or byte == 10 or byte == 13 then index = index + 1
+      else break end
+    end
+  end
+
+  local function parse_string()
+    index = index + 1
+    local pieces, segment, output_size = {}, index, 0
+    while index <= #text do
+      local byte = string_byte(text, index)
+      if byte == 34 then
+        if index > segment then pieces[#pieces + 1] = string_sub(text, segment, index - 1) end
+        index = index + 1
+        local value = table_concat(pieces)
+        if #value > limits.string_limit then return nil, "JSON string limit exceeded" end
+        if not valid_utf8(value) then return nil, "JSON string is not valid UTF-8" end
+        return value
+      elseif byte == 92 then
+        if index > segment then
+          local raw = string_sub(text, segment, index - 1)
+          output_size = output_size + #raw
+          pieces[#pieces + 1] = raw
+        end
+        local escape = string_byte(text, index + 1)
+        local replacement
+        if escape == 34 then replacement = '"'
+        elseif escape == 92 then replacement = "\\"
+        elseif escape == 47 then replacement = "/"
+        elseif escape == 98 then replacement = string_char(8)
+        elseif escape == 102 then replacement = string_char(12)
+        elseif escape == 110 then replacement = "\n"
+        elseif escape == 114 then replacement = "\r"
+        elseif escape == 116 then replacement = "\t"
+        elseif escape == 117 then
+          local function hex4(position)
+            local value = 0
+            for offset = 0, 3 do
+              local digit = string_byte(text, position + offset)
+              if digit == nil then return nil end
+              if digit >= 48 and digit <= 57 then digit = digit - 48
+              elseif digit >= 65 and digit <= 70 then digit = digit - 55
+              elseif digit >= 97 and digit <= 102 then digit = digit - 87
+              else return nil end
+              value = value * 16 + digit
+            end
+            return value
+          end
+          local codepoint = hex4(index + 2)
+          if codepoint == nil then return nil, "invalid JSON Unicode escape" end
+          index = index + 6
+          if codepoint >= 55296 and codepoint <= 56319 then
+            if string_sub(text, index, index + 1) ~= "\\u" then
+              return nil, "unpaired JSON high surrogate"
+            end
+            local low = hex4(index + 2)
+            if low == nil or low < 56320 or low > 57343 then
+              return nil, "invalid JSON surrogate pair"
+            end
+            codepoint = 65536 + (codepoint - 55296) * 1024 + (low - 56320)
+            index = index + 6
+          elseif codepoint >= 56320 and codepoint <= 57343 then
+            return nil, "unpaired JSON low surrogate"
+          end
+          replacement = utf8_codepoint(codepoint)
+          pieces[#pieces + 1] = replacement
+          output_size = output_size + #replacement
+          segment = index
+          if output_size > limits.string_limit then return nil, "JSON string limit exceeded" end
+        else
+          return nil, "invalid JSON string escape"
+        end
+        if escape ~= 117 then
+          if replacement == nil then return nil, "incomplete JSON string escape" end
+          pieces[#pieces + 1] = replacement
+          output_size = output_size + #replacement
+          index = index + 2
+          segment = index
+          if output_size > limits.string_limit then return nil, "JSON string limit exceeded" end
+        end
+      elseif byte < 32 then
+        return nil, "unescaped control byte in JSON string"
+      else
+        index = index + 1
+      end
+    end
+    return nil, "unterminated JSON string"
+  end
+
+  local parse_value
+  parse_value = function(depth)
+    skip_space()
+    nodes = nodes + 1
+    if nodes > limits.node_limit then return nil, "JSON node limit exceeded" end
+    local first = string_byte(text, index)
+    if first == 34 then return parse_string() end
+    if first == 123 or first == 91 then
+      if depth >= limits.depth_limit then return nil, "JSON nesting limit exceeded" end
+      local is_object = first == 123
+      local result, seen = is_object and {} or json_array(), {}
+      index = index + 1
+      skip_space()
+      local close = is_object and 125 or 93
+      if string_byte(text, index) == close then
+        index = index + 1
+        return result
+      end
+      while true do
+        entries = entries + 1
+        if entries > limits.entry_limit then return nil, "JSON entry limit exceeded" end
+        if is_object then
+          if string_byte(text, index) ~= 34 then return nil, "JSON object key must be a string" end
+          local key, key_error = parse_string()
+          if key == nil then return nil, key_error end
+          if seen[key] then return nil, "duplicate JSON object key" end
+          seen[key] = true
+          skip_space()
+          if string_byte(text, index) ~= 58 then return nil, "missing colon in JSON object" end
+          index = index + 1
+          local value, value_error = parse_value(depth + 1)
+          if value == nil then return nil, value_error end
+          result[key] = value
+        else
+          local value, value_error = parse_value(depth + 1)
+          if value == nil then return nil, value_error end
+          result[#result + 1] = value
+        end
+        skip_space()
+        local byte = string_byte(text, index)
+        if byte == close then
+          index = index + 1
+          return result
+        end
+        if byte ~= 44 then return nil, "expected comma or closing delimiter in JSON" end
+        index = index + 1
+        skip_space()
+      end
+    end
+    if string_sub(text, index, index + 3) == "true" then index = index + 4; return true end
+    if string_sub(text, index, index + 4) == "false" then index = index + 5; return false end
+    if string_sub(text, index, index + 3) == "null" then index = index + 4; return JSON_NULL end
+
+    local start = index
+    if first == 45 then index = index + 1; first = string_byte(text, index) end
+    if first == 48 then
+      index = index + 1
+      local next_byte = string_byte(text, index)
+      if next_byte ~= nil and next_byte >= 48 and next_byte <= 57 then
+        return nil, "leading zero in JSON number"
+      end
+    elseif first ~= nil and first >= 49 and first <= 57 then
+      repeat index = index + 1; first = string_byte(text, index)
+      until first == nil or first < 48 or first > 57
+    else
+      return nil, "invalid JSON value"
+    end
+    if string_byte(text, index) == 46 then
+      index = index + 1
+      first = string_byte(text, index)
+      if first == nil or first < 48 or first > 57 then return nil, "invalid JSON fraction" end
+      repeat index = index + 1; first = string_byte(text, index)
+      until first == nil or first < 48 or first > 57
+    end
+    first = string_byte(text, index)
+    if first == 69 or first == 101 then
+      index = index + 1
+      first = string_byte(text, index)
+      if first == 43 or first == 45 then index = index + 1; first = string_byte(text, index) end
+      if first == nil or first < 48 or first > 57 then return nil, "invalid JSON exponent" end
+      repeat index = index + 1; first = string_byte(text, index)
+      until first == nil or first < 48 or first > 57
+    end
+    local number_text = string_sub(text, start, index - 1)
+    if decimal_separator ~= "." then
+      number_text = string_gsub(number_text, "%.", decimal_separator)
+    end
+    local number = number_value(number_text)
+    if number == nil or number ~= number or number == math_huge or number == -math_huge then
+      return nil, "JSON number is outside the finite range"
+    end
+    return number
+  end
+
+  local value, err = parse_value(0)
+  if value == nil then return nil, err end
+  skip_space()
+  if index <= #text then return nil, "trailing data after JSON value" end
+  return value
+end
+
+function M.decode_json(text, options)
+  return parse_json(text, options)
 end
 
 local function max_entries(options)
@@ -252,7 +694,7 @@ local function function_description(value, include_debug_metadata)
 end
 
 local function collect_named(table_value, limit)
-  local result, count, scanned, bytes, truncated = {}, 0, 0, 0, false
+  local result, count, scanned, bytes, truncated = json_array(), 0, 0, 0, false
   if type_value(table_value) ~= "table" then return result, false end
   local key, value = next_value(table_value)
   while key ~= nil do
@@ -289,7 +731,7 @@ local function describe_searchers(package_table, limit, include_debug_metadata)
   local searchers = type_value(package_table) == "table"
     and rawget_value(package_table, field) or nil
   local result = {
-    field = field, entries = {}, length = 0, truncated = false,
+    field = field, entries = json_array(), length = 0, truncated = false,
     terminated_at = nil, unreachable_entries = false,
     tail_scan_truncated = false,
   }
@@ -350,13 +792,13 @@ function M.snapshot(options)
     observation = "cooperative-live",
     runtime = runtime,
     package = {},
-    limitations = {
+    limitations = json_array({
       "Only public package-table fields are observed; the runtime registry may hold different tables.",
       "CWD, environment values and native loader state are not queried.",
       "Runtime and package strings are bounded; truncated fields are marked.",
       "Loaded and preloaded values are represented by type and truthiness only.",
       "Registered adapter metadata is listed without invoking adapter callbacks.",
-    },
+    }),
     adapters = adapter_listing(),
     limits = {
       entry_limit = limit,
@@ -405,6 +847,205 @@ local function pointer_component(value)
   return string_gsub(string_gsub(value, "~", "~0"), "/", "~1")
 end
 
+local function has_only_fields(value, allowed)
+  if type_value(value) ~= "table" then return false end
+  local key = next_value(value)
+  while key ~= nil do
+    if type_value(key) ~= "string" or allowed[key] ~= true then return false end
+    key = next_value(value, key)
+  end
+  return true
+end
+
+local function dense_array(value, item_check)
+  if type_value(value) ~= "table" then return false end
+  local count, maximum = 0, 0
+  local key = next_value(value)
+  while key ~= nil do
+    if type_value(key) ~= "number" or key < 1 or key > 100000
+      or key ~= math_floor(key) then return false end
+    count = count + 1
+    if key > maximum then maximum = key end
+    key = next_value(value, key)
+  end
+  if count ~= maximum then return false end
+  if count == 0 and JSON_ARRAYS[value] ~= true then return false end
+  for index = 1, count do
+    if not item_check(rawget_value(value, index)) then return false end
+  end
+  return true
+end
+
+local function snapshot_envelope(value)
+  return type_value(value) == "table"
+    and rawget_value(value, "schema_version") == 1
+    and rawget_value(value, "observation") == "cooperative-live"
+    and type_value(rawget_value(value, "runtime")) == "table"
+    and type_value(rawget_value(value, "package")) == "table"
+end
+
+local function lua_type_name(value)
+  return value == "nil" or value == "string" or value == "number"
+    or value == "boolean" or value == "table" or value == "function"
+    or value == "userdata" or value == "thread"
+end
+
+local function valid_module_entry(item)
+  return has_only_fields(item, { name = true, value_type = true, truthy = true })
+    and type_value(rawget_value(item, "name")) == "string"
+    and lua_type_name(rawget_value(item, "value_type"))
+    and type_value(rawget_value(item, "truthy")) == "boolean"
+end
+
+local function valid_searcher_entry(item)
+  if not has_only_fields(item, {
+    index = true, value_type = true, is_hole = true, reachable = true,
+    function_kind = true, source = true, source_truncated = true,
+    definition_line = true,
+  }) or type_value(rawget_value(item, "index")) ~= "number"
+    or rawget_value(item, "index") < 1
+    or rawget_value(item, "index") > 100001
+    or rawget_value(item, "index") ~= math_floor(rawget_value(item, "index"))
+    or type_value(rawget_value(item, "value_type")) ~= "string"
+    or not lua_type_name(rawget_value(item, "value_type"))
+    or type_value(rawget_value(item, "is_hole")) ~= "boolean"
+    or type_value(rawget_value(item, "reachable")) ~= "boolean" then return false end
+  local kind = rawget_value(item, "function_kind")
+  if kind ~= nil and kind ~= "unknown" and kind ~= "Lua" and kind ~= "C" then return false end
+  local source = rawget_value(item, "source")
+  if source ~= nil and type_value(source) ~= "string" then return false end
+  local source_truncated = rawget_value(item, "source_truncated")
+  if source_truncated ~= nil and type_value(source_truncated) ~= "boolean" then return false end
+  local line = rawget_value(item, "definition_line")
+  return line == nil or type_value(line) == "number"
+end
+
+local function valid_searchers(value)
+  if type_value(value) ~= "table" then return false end
+  local length = rawget_value(value, "length")
+  local terminated_at = rawget_value(value, "terminated_at")
+  return has_only_fields(value, {
+    field = true, entries = true, length = true, truncated = true,
+    terminated_at = true, unreachable_entries = true, tail_scan_truncated = true,
+  })
+    and (rawget_value(value, "field") == "loaders"
+      or rawget_value(value, "field") == "searchers")
+    and dense_array(rawget_value(value, "entries"), valid_searcher_entry)
+    and type_value(length) == "number" and length >= 0 and length <= 100000
+    and length == math_floor(length)
+    and type_value(rawget_value(value, "truncated")) == "boolean"
+    and type_value(rawget_value(value, "unreachable_entries")) == "boolean"
+    and type_value(rawget_value(value, "tail_scan_truncated")) == "boolean"
+    and (terminated_at == nil or (type_value(terminated_at) == "number"
+      and terminated_at >= 1 and terminated_at <= 100001
+      and terminated_at == math_floor(terminated_at)))
+end
+
+local function valid_adapter_entry(value)
+  if not has_only_fields(value, {
+    id = true, api_version = true, label = true, operations = true,
+    semantics = true, limitations = true,
+  }) or type_value(rawget_value(value, "id")) ~= "string"
+    or rawget_value(value, "api_version") ~= ADAPTER_API_VERSION
+    or type_value(rawget_value(value, "label")) ~= "string" then return false end
+  return dense_array(rawget_value(value, "operations"), function(operation)
+    return type_value(operation) == "string"
+      and (operation == "identify" or operation == "snapshot" or operation == "inspect"
+        or operation == "enrich" or operation == "cache" or operation == "findings")
+  end)
+end
+
+local function valid_snapshot(value)
+  if not snapshot_envelope(value) then return false end
+  local root_fields = {
+    schema_version = true, observation = true, runtime = true, package = true,
+    limitations = true, adapters = true, limits = true,
+  }
+  if not has_only_fields(value, root_fields) then return false end
+  local runtime, package_info, limits = rawget_value(value, "runtime"),
+    rawget_value(value, "package"), rawget_value(value, "limits")
+  local runtime_fields = {
+    version = true, version_type = true, version_truncated = true,
+    implementation = true, implementation_truncated = true,
+  }
+  if not has_only_fields(runtime, runtime_fields)
+    or not has_only_fields(package_info, {
+      available = true, path_type = true, cpath_type = true, config_type = true,
+      path = true, cpath = true, config = true, path_truncated = true,
+      cpath_truncated = true, config_truncated = true, searchers = true,
+      loaded = true, preload = true,
+    })
+    or not has_only_fields(limits, {
+      entry_limit = true, truncated = true, loaded_truncated = true,
+      preload_truncated = true,
+    }) then return false end
+
+  for _, key in ipairs_values({ "version", "implementation" }) do
+    local item = rawget_value(runtime, key)
+    if item ~= nil and type_value(item) ~= "string" then return false end
+  end
+  local version_type = rawget_value(runtime, "version_type")
+  if version_type ~= nil and (type_value(version_type) ~= "string"
+    or not lua_type_name(version_type)) then return false end
+  for _, key in ipairs_values({ "version_truncated", "implementation_truncated" }) do
+    local item = rawget_value(runtime, key)
+    if item ~= nil and type_value(item) ~= "boolean" then return false end
+  end
+  if type_value(rawget_value(package_info, "available")) ~= "boolean"
+    or type_value(rawget_value(limits, "entry_limit")) ~= "number"
+    or type_value(rawget_value(limits, "truncated")) ~= "boolean"
+    or rawget_value(limits, "entry_limit") < 1
+    or rawget_value(limits, "entry_limit") > 100000
+    or not dense_array(rawget_value(value, "limitations"), function(item)
+      return type_value(item) == "string"
+    end)
+    or not dense_array(rawget_value(value, "adapters"), valid_adapter_entry) then return false end
+  for _, key in ipairs_values({ "loaded_truncated", "preload_truncated" }) do
+    local item = rawget_value(limits, key)
+    if item ~= nil and type_value(item) ~= "boolean" then return false end
+  end
+
+  if rawget_value(package_info, "available") == false then
+    return next_value(package_info, "available") == nil
+  end
+  for _, key in ipairs_values({ "path_type", "cpath_type", "config_type" }) do
+    if type_value(rawget_value(package_info, key)) ~= "string" then return false end
+  end
+  for _, key in ipairs_values({ "path", "cpath", "config" }) do
+    local item = rawget_value(package_info, key)
+    if item ~= nil and type_value(item) ~= "string" then return false end
+  end
+  for _, key in ipairs_values({ "path_truncated", "cpath_truncated", "config_truncated" }) do
+    local item = rawget_value(package_info, key)
+    if item ~= nil and type_value(item) ~= "boolean" then return false end
+  end
+  local searchers = rawget_value(package_info, "searchers")
+  if not valid_searchers(searchers)
+    or not dense_array(rawget_value(package_info, "loaded"), valid_module_entry)
+    or not dense_array(rawget_value(package_info, "preload"), valid_module_entry) then return false end
+  return true
+end
+
+function M.encode_snapshot(snapshot, options)
+  if not valid_snapshot(snapshot) then
+    return nil, "input must be a schema v1 cooperative-live snapshot"
+  end
+  return M.encode_json(snapshot, options)
+end
+
+function M.decode_snapshot(text, options)
+  local snapshot, err = M.decode_json(text, options)
+  if snapshot == nil then return nil, err end
+  if not valid_snapshot(snapshot) then
+    return nil, "input must be a schema v1 cooperative-live snapshot"
+  end
+  return snapshot
+end
+
+function M.snapshot_json(options)
+  return M.encode_snapshot(M.snapshot(options), options)
+end
+
 local function bounded_array_length(value, limit)
   if type_value(value) ~= "table" then return 0, true end
   for index = 1, limit do
@@ -434,14 +1075,7 @@ local function bounded_array_length(value, limit)
 end
 
 function M.compare_snapshots(left, right, options)
-  local function valid_snapshot(value)
-    return type_value(value) == "table"
-      and rawget_value(value, "schema_version") == 1
-      and rawget_value(value, "observation") == "cooperative-live"
-      and type_value(rawget_value(value, "runtime")) == "table"
-      and type_value(rawget_value(value, "package")) == "table"
-  end
-  if not valid_snapshot(left) or not valid_snapshot(right) then
+  if not snapshot_envelope(left) or not snapshot_envelope(right) then
     return nil, "both inputs must be schema v1 cooperative-live snapshots"
   end
 
@@ -454,7 +1088,7 @@ function M.compare_snapshots(left, right, options)
     outcome = "identical",
     left_runtime = nil,
     right_runtime = nil,
-    changes = {},
+    changes = json_array(),
     truncated = false,
     values_included = include_values,
     limits = { entry_limit = entry_limit, change_limit = change_limit },
@@ -631,6 +1265,14 @@ function M.compare_snapshots(left, right, options)
   return report
 end
 
+function M.compare_snapshot_json(left_json, right_json, options)
+  local left, left_error = M.decode_snapshot(left_json, options)
+  if left == nil then return nil, "left snapshot: " .. tostring_value(left_error) end
+  local right, right_error = M.decode_snapshot(right_json, options)
+  if right == nil then return nil, "right snapshot: " .. tostring_value(right_error) end
+  return M.compare_snapshots(left, right, options)
+end
+
 function M.describe_searchers(options)
   return M.snapshot(options).package.searchers
 end
@@ -677,12 +1319,12 @@ function M.probe_searchers(name, options)
     unreachable_searchers = unreachable,
     tail_scan_truncated = tail_scan_truncated,
     module = name,
-    searchers = {},
-    limitations = {
+    searchers = json_array(),
+    limitations = json_array({
       "Invokes searchers in the public package table; custom code may have arbitrary side effects.",
       "Does not invoke the returned loader or establish that the module will load.",
       "Does not inspect runtime registry tables or custom require implementations.",
-    },
+    }),
   }
   if loaded_value ~= nil and loaded_value ~= false then
     report.outcome = "already-loaded"
@@ -857,7 +1499,7 @@ local function begin_trace(mode, options)
     include_messages = field_options(options, "include_messages") == true,
     event_limit = event_limit,
     depth_limit = depth_limit,
-    events = {},
+    events = json_array(),
     depth = 0,
     truncated = false,
     package_table = package_table,
@@ -921,8 +1563,8 @@ end
 
 function M.events()
   local trace = active_trace
-  if trace == nil then return {} end
-  local result = {}
+  if trace == nil then return json_array() end
+  local result = json_array()
   for index, item in ipairs_values(trace.events) do
     local copy = {}
     for key, value in next_value, item do copy[key] = value end

@@ -722,4 +722,133 @@ return function(T, eq)
     assert(limit_err:find("limit", 1, true) ~= nil)
     for index = 1, 32 do assert(diagnostics.unregister_adapter("unit-limit-" .. index)) end
   end)
+
+  T.test("U48 JSON codec is deterministic, UTF-8 strict, and round-trips snapshots", function()
+    local value = {
+      z = "quote: \" slash: \\ control: \001\t\n",
+      a = { true, false, -12.5, "snowman: \226\152\131 face: \240\159\152\128" },
+    }
+    local encoded = assert(diagnostics.encode_json(value))
+    eq(encoded:sub(1, 5), '{"a":')
+    assert(encoded:find("\\u0001", 1, true) ~= nil)
+    local decoded = assert(diagnostics.decode_json(encoded))
+    eq(decoded.a[1], true)
+    eq(decoded.a[2], false)
+    eq(decoded.a[3], -12.5)
+    eq(decoded.a[4], value.a[4])
+    eq(decoded.z, value.z)
+    eq(assert(diagnostics.encode_json(decoded)), encoded)
+    if math.type ~= nil and math.type(9007199254740993) == "integer" then
+      local large_integer = 9007199254740993
+      local integer_json = assert(diagnostics.encode_json(large_integer))
+      eq(integer_json, "9007199254740993")
+      eq(assert(diagnostics.decode_json(integer_json)), large_integer)
+    end
+    local empty_array = diagnostics.array()
+    eq(assert(diagnostics.encode_json({ empty = empty_array, object = {} })),
+      '{"empty":[],"object":{}}')
+    empty_array.name = "invalid"
+    eq(diagnostics.encode_json(empty_array), nil)
+
+    local escaped = assert(diagnostics.decode_json(
+      '{"text":"\\u2603 \\ud83d\\ude00","array":[],"object":{},"null":null}'
+    ))
+    eq(escaped.text, "\226\152\131 \240\159\152\128")
+    eq(assert(diagnostics.encode_json(escaped)),
+      '{"array":[],"null":null,"object":{},"text":"\226\152\131 \240\159\152\128"}')
+
+    local snapshot = diagnostics.snapshot()
+    local snapshot_json = assert(diagnostics.encode_snapshot(snapshot))
+    local decoded_snapshot = assert(diagnostics.decode_snapshot(snapshot_json))
+    eq(assert(diagnostics.encode_snapshot(decoded_snapshot)), snapshot_json)
+    eq(assert(diagnostics.compare_snapshot_json(snapshot_json, snapshot_json)).outcome,
+      "identical")
+    local altered = assert(diagnostics.decode_snapshot(snapshot_json))
+    altered.package.path = altered.package.path .. ";snapshot-test"
+    local altered_json = assert(diagnostics.encode_snapshot(altered))
+    eq(assert(diagnostics.compare_snapshot_json(snapshot_json, altered_json)).outcome,
+      "different")
+    eq(assert(diagnostics.snapshot_json()):sub(1, 1), "{")
+  end)
+
+  T.test("U49 JSON codec rejects malformed input and bounded-shape violations", function()
+    local invalid = {
+      "", "{", "[1,]", "01", "1e", "true false", '{"x":1,"x":2}',
+      '"\\ud800"', '"\\udc00"', '"\\x20"',
+    }
+    for _, text in ipairs(invalid) do
+      local value, err = diagnostics.decode_json(text)
+      eq(value, nil)
+      assert(type(err) == "string")
+    end
+    local bad_utf8 = diagnostics.decode_json('"' .. string.char(255) .. '"')
+    eq(bad_utf8, nil)
+    local string_metatable = getmetatable("")
+    local original_index, callbacks = string_metatable.__index, 0
+    string_metatable.__index = function(_, key)
+      callbacks = callbacks + 1
+      error("unexpected string metamethod: " .. tostring(key))
+    end
+    local decode_ok, decoded_escape = pcall(diagnostics.decode_json, '"\\u2603"')
+    string_metatable.__index = original_index
+    assert(decode_ok, decoded_escape)
+    eq(decoded_escape, "\226\152\131")
+    eq(callbacks, 0)
+    local too_deep = diagnostics.decode_json("[[[[0]]]]", { depth_limit = 2 })
+    eq(too_deep, nil)
+    local too_many = diagnostics.decode_json("[1,2]", { entry_limit = 1 })
+    eq(too_many, nil)
+    eq(diagnostics.decode_json('{"x":1}', { node_limit = 1 }), nil)
+    local too_large = diagnostics.decode_json('"12345"', { byte_limit = 4 })
+    eq(too_large, nil)
+
+    local cycle = {}; cycle.self = cycle
+    eq(diagnostics.encode_json(cycle), nil)
+    eq(diagnostics.encode_json({ [1] = true, [3] = false }), nil)
+    eq(diagnostics.encode_json({ [1] = true, named = false }), nil)
+    eq(diagnostics.encode_json(string.char(255)), nil)
+    eq(diagnostics.encode_json({ value = math.huge }), nil)
+    eq(diagnostics.encode_json({ value = function() end }), nil)
+    eq(diagnostics.encode_json({ value = "123456" }, { byte_limit = 5 }), nil)
+    eq(diagnostics.encode_json({ child = { value = true } }, { depth_limit = 1 }), nil)
+    eq(diagnostics.encode_json({ a = 1, b = 2 }, { entry_limit = 1 }), nil)
+  end)
+
+  T.test("U50 snapshot JSON validates shape and preserves JSON null metadata", function()
+    local snapshot = diagnostics.snapshot()
+    local encoded = assert(diagnostics.encode_snapshot(snapshot))
+    local invalid, err = diagnostics.decode_snapshot('{"schema_version":1}')
+    eq(invalid, nil)
+    assert(err:find("schema v1", 1, true) ~= nil)
+    local malformed = diagnostics.snapshot()
+    malformed.package.loaded = {}
+    eq(diagnostics.encode_snapshot(malformed), nil)
+    malformed = diagnostics.snapshot()
+    malformed.package.loaded[1] = {
+      name = "broken", value_type = "mystery", truthy = true,
+    }
+    eq(diagnostics.encode_snapshot(malformed), nil)
+    local parsed_null = assert(diagnostics.decode_json("null"))
+    eq(parsed_null, diagnostics.null)
+    assert(diagnostics.register_adapter({
+      api_version = 1, id = "unit-json-null", label = "JSON null metadata",
+      semantics = { nullable = parsed_null }, identify = function() return false end,
+    }))
+    snapshot = diagnostics.snapshot()
+    encoded = assert(diagnostics.encode_snapshot(snapshot))
+    assert(encoded:find('"nullable":null', 1, true) ~= nil)
+    local decoded = assert(diagnostics.decode_snapshot(encoded))
+    assert(decoded.adapters[1].semantics.nullable ~= nil)
+    eq(assert(diagnostics.encode_snapshot(decoded)), encoded)
+    assert(diagnostics.unregister_adapter("unit-json-null"))
+
+    snapshot = diagnostics.snapshot()
+    snapshot.package.path = string.char(255)
+    local invalid_path, path_err = diagnostics.encode_snapshot(snapshot)
+    eq(invalid_path, nil)
+    assert(path_err:find("UTF-8", 1, true) ~= nil)
+    local malformed, malformed_err = diagnostics.compare_snapshot_json(encoded, "not json")
+    eq(malformed, nil)
+    assert(malformed_err:find("right snapshot", 1, true) ~= nil)
+  end)
 end

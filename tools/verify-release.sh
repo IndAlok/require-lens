@@ -43,6 +43,19 @@ grep -q '"outcome": "located"' "$work/out.json"
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v1.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v2.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v3.schema.json" ]]
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-v1.schema.json" ]]
+
+cat > "$work/snapshot.lua" <<'LUA'
+local rl = dofile(arg[1])
+local before = assert(rl.snapshot_json())
+local roundtrip = assert(rl.encode_snapshot(assert(rl.decode_snapshot(before))))
+local compared = assert(rl.compare_snapshot_json(before, roundtrip))
+assert(compared.outcome == "identical")
+io.write(before)
+LUA
+env -i LC_ALL=C PATH="/usr/bin:/bin" "$lua54" "$work/snapshot.lua" \
+  "$prefix/share/require-lens/diagnostics.lua" > "$work/snapshot.json"
+grep -q '"observation":"cooperative-live"' "$work/snapshot.json"
 
 # Run acceptance cases through the installed launcher from a different cwd.
 (

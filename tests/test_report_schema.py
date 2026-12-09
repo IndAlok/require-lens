@@ -16,6 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 SCHEMA_V1 = REPO / "docs" / "schemas" / "require-lens-report-v1.schema.json"
 SCHEMA_V2 = REPO / "docs" / "schemas" / "require-lens-report-v2.schema.json"
 SCHEMA_V3 = REPO / "docs" / "schemas" / "require-lens-report-v3.schema.json"
+SNAPSHOT_SCHEMA = REPO / "docs" / "schemas" / "require-lens-snapshot-v1.schema.json"
 LAUNCHERS = (REPO / "bin" / "require-lens", REPO / "bin" / "require-lens.py")
 
 
@@ -66,6 +67,55 @@ def validate(validator: Draft202012Validator, report: dict, label: str) -> None:
             for error in errors
         )
         raise AssertionError("%s violates report schema: %s" % (label, details))
+
+
+def run_snapshot(lua: Path, cwd: Path) -> dict:
+    script = cwd / "emit_snapshot.lua"
+    script.write_text(
+        'local rl = dofile(arg[1])\n'
+        'local null = assert(rl.decode_json("null"))\n'
+        'assert(rl.register_adapter({api_version=1,id="schema-null",'
+        'label="Schema null fixture",semantics={nullable=null},'
+        'identify=function() error("snapshot invoked adapter") end}))\n'
+        'io.write(assert(rl.snapshot_json()))\n',
+        encoding="utf-8",
+    )
+    command = [str(lua), str(script), str(REPO / "src" / "diagnostics.lua")]
+    process = subprocess.run(
+        command,
+        cwd=str(cwd),
+        env={"LC_ALL": "C", "PATH": "/usr/bin:/bin", "HOME": str(cwd)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=20,
+        check=False,
+    )
+    if process.returncode != 0:
+        raise AssertionError("snapshot exporter failed: "
+                             + process.stderr.decode("utf-8", "replace"))
+    try:
+        return json.loads(process.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise AssertionError("snapshot exporter did not emit valid UTF-8 JSON") from error
+
+
+def check_snapshot_schema(validator: Draft202012Validator, snapshot: dict) -> None:
+    validate(validator, snapshot, "cooperative snapshot")
+    invalid = []
+    wrong_version = json.loads(json.dumps(snapshot))
+    wrong_version["schema_version"] = 2
+    invalid.append(("unsupported snapshot version", wrong_version))
+    unknown = json.loads(json.dumps(snapshot))
+    unknown["unexpected"] = True
+    invalid.append(("unknown snapshot field", unknown))
+    malformed = json.loads(json.dumps(snapshot))
+    malformed["package"]["loaded"].append(
+        {"name": "broken", "value_type": "mystery", "truthy": True}
+    )
+    invalid.append(("unknown loaded value type", malformed))
+    for label, document in invalid:
+        if validator.is_valid(document):
+            raise AssertionError("snapshot schema accepted %s" % label)
 
 
 def validate_graph_invariants(report: dict) -> None:
@@ -166,12 +216,15 @@ def main() -> int:
     schema_v1 = json.loads(SCHEMA_V1.read_text(encoding="utf-8"))
     schema_v2 = json.loads(SCHEMA_V2.read_text(encoding="utf-8"))
     schema_v3 = json.loads(SCHEMA_V3.read_text(encoding="utf-8"))
+    snapshot_schema = json.loads(SNAPSHOT_SCHEMA.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema_v1)
     Draft202012Validator.check_schema(schema_v2)
     Draft202012Validator.check_schema(schema_v3)
+    Draft202012Validator.check_schema(snapshot_schema)
     validator = Draft202012Validator(schema_v1)
     validator_v2 = Draft202012Validator(schema_v2)
     validator_v3 = Draft202012Validator(schema_v3)
+    snapshot_validator = Draft202012Validator(snapshot_schema)
     passed = 0
     with tempfile.TemporaryDirectory(prefix="require-lens-schema-") as temp:
         root = Path(temp)
@@ -184,6 +237,9 @@ def main() -> int:
         empty.mkdir()
         empty_lua = str(empty / "?.lua")
         empty_c = str(empty / "?.so")
+
+        check_snapshot_schema(snapshot_validator, run_snapshot(args.lua, root))
+        passed += 4
 
         for launcher_index, launcher in enumerate(LAUNCHERS):
             if not launcher.is_file():

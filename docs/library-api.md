@@ -17,6 +17,10 @@ local probe = rl.probe_searchers("app.module", { include_messages = true })
 | Function | Behavior |
 | --- | --- |
 | `snapshot(options)` | Reads the public package table, paths, configuration, loaded and preload names and types, and searcher slots. It does not call a searcher or loader. Searcher function kind is `unknown` unless debug metadata is explicitly enabled. |
+| `snapshot_json(options)` / `encode_snapshot(snapshot, options)` | Returns a deterministic JSON encoding of a cooperative snapshot, or an error. It performs no file I/O. |
+| `decode_snapshot(text, options)` | Parses bounded JSON and checks the snapshot v1 envelope and required public state. |
+| `compare_snapshot_json(left, right, options)` | Decodes and compares two exported snapshots without launching a Lua interpreter. |
+| `encode_json(value, options)` / `decode_json(text, options)` | Bounded JSON codec for plain values. `rl.null` represents JSON `null`; `rl.array()` marks an empty table as a JSON array. Decoded arrays retain their array marker. |
 | `compare_snapshots(left, right, options)` | Compares two snapshots from this API and reports changed fields with bounded JSON Pointer paths. Changed strings are omitted unless `include_values = true`. |
 | `describe_searchers(options)` | Returns the searcher field, contiguous reachable slots, optional Lua/C function kind and source/line metadata, the first terminating hole, unreachable numeric entries when found, and truncation status. |
 | `probe_searchers(name, options)` | Invokes searchers in order until one returns a loader, errors, or the search limit is reached. It does not invoke the returned loader. |
@@ -47,6 +51,30 @@ names appear in change paths. The comparison covers runtime identity, public
 package paths, searcher metadata, and loaded/preloaded module state; it cannot
 compare process CWD, environment values, native loader state, or adapter-specific
 semantics. Treat comparison results as private diagnostic data.
+
+Snapshots can be exported by the application and compared later:
+
+```lua
+local before = assert(rl.snapshot_json())
+-- The application chooses where and how to store this string.
+local comparison = assert(rl.compare_snapshot_json(before, other_snapshot_json))
+```
+
+The library does not read or write snapshot files. The JSON format is defined
+by [`require-lens-snapshot-v1.schema.json`](schemas/require-lens-snapshot-v1.schema.json).
+Schema v1 is closed; any shape change requires a new schema version. Unknown
+top-level or core package fields are rejected by `decode_snapshot`. Generic
+JSON object keys are sorted for deterministic output. Empty Lua tables encode
+as objects; use `rl.array()` to create an empty array. Nonempty dense numeric
+tables encode as arrays. JSON strings and object keys must be valid UTF-8, and cycles, sparse/mixed tables,
+non-finite numbers, and inputs beyond configured bounds return errors.
+
+`decode_json` maps JSON `null` to the identity value `rl.null`, so it remains
+distinct from Lua `nil`. Adapter metadata may contain this value and snapshot
+export preserves it. Snapshot JSON is not automatically redacted: effective
+module paths, module names, and adapter metadata may be sensitive. Review it
+before sharing. `include_debug_metadata = true` may add source paths; automatic
+redaction is not provided by this library API.
 
 ## Execution and limits
 

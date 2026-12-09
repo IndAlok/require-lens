@@ -62,9 +62,12 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
                            "require-lens-report-v2.schema.json")
     installed_schema_v3 = (prefix / "share/doc/require-lens/docs/schemas/"
                            "require-lens-report-v3.schema.json")
+    installed_snapshot_schema = (prefix / "share/doc/require-lens/docs/schemas/"
+                                 "require-lens-snapshot-v1.schema.json")
     assert installed_schema.is_file()
     assert installed_schema_v2.is_file()
     assert installed_schema_v3.is_file()
+    assert installed_snapshot_schema.is_file()
     assert ((prefix / "share/require-lens/diagnostics.lua").read_bytes()
             == (REPO / "src/diagnostics.lua").read_bytes())
     assert (prefix / "share/require-lens/install-manifest.txt").is_file()
@@ -122,6 +125,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert (release_dir / "docs/schemas/require-lens-report-v1.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-report-v2.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-report-v3.schema.json").is_file()
+    assert (release_dir / "docs/schemas/require-lens-snapshot-v1.schema.json").is_file()
     assert (release_dir / "share/require-lens/diagnostics.lua").is_file()
     assert (release_dir / "share/require-lens/compile-probe.lua").is_file()
     assert (release_dir / "share/require-lens/source-deps.lua").is_file()

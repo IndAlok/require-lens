@@ -26,8 +26,10 @@ symbol. Require Lens reports a likely API mismatch without loading LPeg. The
 cases and full captured output.
 
 An optional Lua library can snapshot an initialized application's package
-state and trace its searchers when explicitly enabled. Tracing executes the
-application's callbacks in that process; the default CLI does not.
+state, export snapshots for offline comparison, and trace searchers when
+explicitly enabled. Tracing executes the application's callbacks in that
+process; the default CLI does not. See the [library API](docs/library-api.md)
+and [snapshot schema](docs/schemas/require-lens-snapshot-v1.schema.json).
 
 ## Install
 

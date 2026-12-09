@@ -29,9 +29,10 @@ The workflow runs five required checks before building release artifacts:
   evidence against both launchers without invoking module chunks.
 - Portable archive smoke tests on Linux x64/ARM64, macOS x64/ARM64 and Windows
   x64/ARM64, using a representative Lua version on each platform.
-- Draft 2020-12 schema checks against actual v1 and v2 JSON emitted by both
-  launchers, including redacted reports, invalid-byte paths and source
-  dependency evidence. The validator and its
+- Draft 2020-12 schema checks against actual v1, v2 and v3 JSON emitted by both
+  launchers, and the cooperative snapshot emitted by the pinned Lua runtime.
+  Cases include redacted reports, invalid-byte paths, source dependencies,
+  graph evidence, and rejection of malformed documents. The validator and its
   transitive dependencies are hash-pinned in `tests/schema-requirements.txt`.
 
 The non-Linux and ARM64 jobs are smoke coverage, not the full acceptance suite.
