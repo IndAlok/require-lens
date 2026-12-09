@@ -146,6 +146,18 @@ def smoke(lua, extracted, tmp):
         'local report = api.snapshot()\n'
         'assert(report.observation == "cooperative-live")\n'
         'assert(report.package.available == true)\n'
+        'local same = assert(api.compare_snapshots(report, api.snapshot()))\n'
+        'assert(same.outcome == "identical")\n'
+        'local changed = api.snapshot()\n'
+        'changed.package.path = changed.package.path .. ";require-lens-ci"\n'
+        'local diff = assert(api.compare_snapshots(report, changed))\n'
+        'assert(diff.outcome == "different")\n'
+        'for _, item in ipairs(diff.changes) do\n'
+        '  if item.path == "/package/path" then assert(item.after == nil) end\n'
+        'end\n'
+        'local unavailable = { schema_version = 1, observation = "cooperative-live", '
+        'runtime = report.runtime, package = { available = false } }\n'
+        'assert(api.compare_snapshots(unavailable, unavailable).outcome == "identical")\n'
     )
     diagnostic_env = {key: value for key, value in os.environ.items()
                       if not key.upper().startswith(("LUA_INIT", "LUA_PATH", "LUA_CPATH"))}
