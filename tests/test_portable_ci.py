@@ -12,6 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("portable_ci", ROOT / "tools/portable-ci.py")
 portable_ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(portable_ci)
+launcher_spec = importlib.util.spec_from_file_location(
+    "require_lens_launcher", ROOT / "bin/require-lens.py")
+portable_launcher = importlib.util.module_from_spec(launcher_spec)
+launcher_spec.loader.exec_module(portable_launcher)
 
 
 def make_archive(path, entries):
@@ -93,8 +97,10 @@ class SourceArchiveTests(unittest.TestCase):
 class PortablePackageTests(unittest.TestCase):
     def test_nested_schema_is_in_portable_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary) / "require-lens.lua"
+            bundle.write_text("return {}\n", encoding="utf-8")
             archive = portable_ci.pack(
-                Path(temporary), ROOT / "build/require-lens.lua")
+                Path(temporary), bundle)
             with zipfile.ZipFile(archive) as package:
                 names = set(package.namelist())
                 root = "require-lens-" + (ROOT / "VERSION").read_text().strip()
@@ -112,6 +118,23 @@ class PortablePackageTests(unittest.TestCase):
                 self.assertIn(source_deps, names)
                 self.assertIn(b"schemas/require-lens-report-v1.schema.json",
                               package.read(readme))
+
+
+class PortableSymbolTests(unittest.TestCase):
+    def test_macho_imports_include_prebound_lazy_symbols(self):
+        output = (
+            "0000000100003f40 (__TEXT,__text) external _luaopen_abi\n"
+            "9005cea4 (prebound undefined [lazy bound]) external "
+            "_lua_newuserdata (from liblua.5.3.dylib)\n"
+        )
+        exports, imports = portable_launcher.parse_macho_symbols(output)
+        self.assertEqual(exports, ["luaopen_abi"])
+        self.assertEqual(imports, ["lua_newuserdata"])
+
+    def test_macho_import_parser_accepts_unbound_symbols(self):
+        output = "                 (undefined) external _lua_newuserdatauv\n"
+        self.assertEqual(portable_launcher.parse_macho_symbols(output),
+                         ([], ["lua_newuserdatauv"]))
 
 
 if __name__ == "__main__":

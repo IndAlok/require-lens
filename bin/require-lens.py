@@ -121,8 +121,7 @@ def native_symbols(path, file_format, cpu):
         if arch:
             output = tool_output(["/usr/bin/nm", "-arch", arch, "-m", path])
             if output is not None:
-                exports = re.findall(r"(?m)^.*\(__TEXT,__text\) external _(luaopen_\w+)(?:\s|$)", output)
-                imports = re.findall(r"(?m)^.*\(undefined\) external _(lua_\w+)(?:\s|$)", output)
+                exports, imports = parse_macho_symbols(output)
                 return "Mach-O symbol table", exports, imports
     if file_format == "PE" and os.name == "nt":
         # Use a system-installed tool only. An arbitrary project directory may
@@ -138,6 +137,16 @@ def native_symbols(path, file_format, cpu):
                 imports = re.findall(r"(?m)^  Symbol: (lua_\w+) \(", output)
                 return "PE export and import tables", exports, imports
     return None
+
+
+def parse_macho_symbols(output):
+    """Extract only Lua exports and imports from bounded `nm -m` output."""
+    exports = re.findall(
+        r"(?m)^.*\(__TEXT,__text\) external _(luaopen_\w+)(?:\s|$)", output)
+    imports = re.findall(
+        r"(?m)^.*\((?:prebound\s+)?undefined(?:\s+\[[^\]]+\])*\)"
+        r"\s+external _(lua_\w+)(?:\s|$)", output)
+    return exports, imports
 
 
 def inspect_native(path, interpreter):
@@ -197,6 +206,13 @@ def stat_identity(info):
     return ":".join(str(value) for value in (
         info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
     ))
+
+
+def windows_path_is_reserved(path):
+    checker = getattr(os.path, "isreserved", None)
+    if checker is not None:
+        return checker(path)
+    return PureWindowsPath(path).is_reserved()
 
 
 def compile_source(path, expected_size, expected_identity, lua, probe_path, base_env,
@@ -272,9 +288,10 @@ def compile_source(path, expected_size, expected_identity, lua, probe_path, base
             return "unknown", "compile-only process returned an invalid result"
 
     try:
-        current = os.stat(path)
-        if not stat.S_ISREG(current.st_mode) or stat_identity(current) != expected_identity:
-            return "changed", ""
+        with open_regular(path) as current_file:
+            current = os.fstat(current_file.fileno())
+            if stat_identity(current) != expected_identity:
+                return "changed", ""
     except OSError:
         return "changed", ""
     return result
@@ -285,8 +302,7 @@ def respond(op, raw, interpreter, lua, probe_path, base_env,
     try:
         path = raw.decode("mbcs") if os.name == "nt" else os.fsdecode(raw)
         if os.name == "nt":
-            windows_path = PureWindowsPath(path)
-            if windows_path.is_reserved() or path.replace("/", "\\").startswith(("\\\\",)):
+            if windows_path_is_reserved(path) or path.replace("/", "\\").startswith(("\\\\",)):
                 return "unknown", "Windows device and UNC paths are outside portable inspection."
         if op == b"stat":
             return classify(path)
