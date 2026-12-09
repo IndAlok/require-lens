@@ -248,7 +248,8 @@ local function scanner(source)
 
     if token.kind == "identifier" and token.value == "require"
       and not (prior and prior.kind == "symbol"
-        and (prior.value == "." or prior.value == ":")) then
+        and (prior.value == "." or prior.value == ":"))
+      and not (prior and prior.kind == "identifier" and prior.value == "function") then
       local first = peek(1)
       if first.kind == "string" then
         add_literal(take())

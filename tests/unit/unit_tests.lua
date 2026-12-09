@@ -848,6 +848,17 @@ T.test("U44 source dependency scanner counts CR, LF, and CRLF lines", function()
   eq(crlf.literal_requires[2].line, 3)
 end)
 
+T.test("U46 source dependency scanner skips function declarations named require", function()
+  local declarations = assert(source_deps.scan(
+    "function require(name) end\nlocal function require(value) end\n"))
+  eq(#declarations.literal_requires, 0)
+  eq(declarations.dynamic_calls, 0)
+
+  local actual_call = assert(source_deps.scan(
+    "function require(name) end\nrequire(computed_name)\n"))
+  eq(actual_call.dynamic_calls, 1)
+end)
+
 assert(loadfile(arg[1] .. "/tests/unit/diagnostics_tests.lua"))()(T, eq)
 
 local failures = 0
