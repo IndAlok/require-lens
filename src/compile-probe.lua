@@ -49,7 +49,17 @@ if expected == nil or expected < 0 or expected ~= math.floor(expected) then
 end
 if expected > MAX_BYTES then finish("LIMIT") end
 
-local source = io.stdin:read(MAX_BYTES + 1)
+local source_file = type(arg) == "table" and arg[1] or nil
+local source
+if type(source_file) == "string" and source_file ~= "" then
+  local input = io.open(source_file, "rb")
+  if input == nil then finish("UNKNOWN", "source-file-unavailable") end
+  source = input:read(MAX_BYTES + 1)
+  local closed = input:close()
+  if closed == nil then finish("UNKNOWN", "source-file-unavailable") end
+else
+  source = io.stdin:read(MAX_BYTES + 1)
+end
 if source == nil then source = "" end
 if #source > MAX_BYTES then finish("LIMIT") end
 if #source ~= expected then finish("UNKNOWN", "file-changed") end

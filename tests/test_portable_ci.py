@@ -1,6 +1,7 @@
 """Security regression tests for the source archive extractor used in CI."""
 import io
 import importlib.util
+import random
 from pathlib import Path
 import sys
 import tarfile
@@ -135,6 +136,37 @@ class PortableSymbolTests(unittest.TestCase):
         output = "                 (undefined) external _lua_newuserdatauv\n"
         self.assertEqual(portable_launcher.parse_macho_symbols(output),
                          ([], ["lua_newuserdatauv"]))
+
+
+class NativeHeaderFuzzTests(unittest.TestCase):
+    def test_mutated_binary_headers_return_bounded_results(self):
+        rng = random.Random(0x524C)
+        magics = (
+            b"\x7fELF", b"MZ", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe", b"\xbf\xba\xfe\xca",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "candidate.bin"
+            for index in range(600):
+                data = bytearray(rng.randbytes(rng.randrange(0, 2049)))
+                if index % 3 == 0:
+                    magic = magics[rng.randrange(len(magics))]
+                    data[:len(magic)] = magic
+                path.write_bytes(data)
+                for target_cpu in (None, 0x01000007, 0x0100000C):
+                    result = portable_launcher.identity(path, target_cpu)
+                    self.assertTrue(result is None or (
+                        isinstance(result, tuple) and len(result) == 3),
+                        "native header parser returned an invalid result")
+
+    def test_mutated_macho_symbol_text_is_bounded(self):
+        rng = random.Random(0x4D414348)
+        alphabet = " ()[]_abcdefghijklmnopqrstuvwxyz0123456789\n"
+        for _ in range(600):
+            output = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 2049)))
+            exports, imports = portable_launcher.parse_macho_symbols(output)
+            self.assertLessEqual(len(exports), len(output))
+            self.assertLessEqual(len(imports), len(output))
 
 
 if __name__ == "__main__":

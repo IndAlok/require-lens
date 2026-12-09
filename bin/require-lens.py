@@ -9,6 +9,7 @@ import re
 import stat
 import struct
 import subprocess
+import tempfile
 import threading
 import sys
 
@@ -248,17 +249,21 @@ def compile_source(path, expected_size, expected_identity, lua, probe_path, base
     if include_dependencies:
         env["REQUIRE_LENS_SOURCE_DEPENDENCIES"] = "1"
     try:
-        with subprocess.Popen([str(lua), "--", str(probe_path)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=env) as child:
-            try:
-                output, _ = child.communicate(data, timeout=SOURCE_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.communicate()
-                return "unknown", "compile-only check exceeded its time limit"
-        if child.returncode != 0 or len(output) > SOURCE_RESULT_LIMIT:
-            return "unknown", "compile-only process returned an invalid result"
+        with tempfile.TemporaryDirectory(prefix="require-lens source ") as directory:
+            source_path = Path(directory) / "candidate.lua"
+            with source_path.open("xb") as transfer:
+                transfer.write(data)
+            with subprocess.Popen([str(lua), "--", str(probe_path), str(source_path)],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, env=env) as child:
+                try:
+                    output, _ = child.communicate(timeout=SOURCE_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                    return "unknown", "compile-only check exceeded its time limit"
+            if child.returncode != 0 or len(output) > SOURCE_RESULT_LIMIT:
+                return "unknown", "compile-only process returned an invalid result"
     except OSError:
         return "unknown", "target interpreter could not start the compile-only check"
 

@@ -32,9 +32,14 @@ M.ABI_RULES = {
     case = "R10",
   },
   {
-    versions = { ["Lua 5.3"] = true },
+    versions = { ["Lua 5.1"] = true, ["Lua 5.2"] = true, ["Lua 5.3"] = true },
     import = "lua_newuserdatauv",
-    headers = { "https://www.lua.org/source/5.3/lua.h.html" },
+    headers = {
+      "https://www.lua.org/source/5.1/lua.h.html",
+      "https://www.lua.org/source/5.2/lua.h.html",
+      "https://www.lua.org/source/5.3/lua.h.html",
+      "https://luajit.org/extensions.html",
+    },
     case = "R11",
   },
 }
@@ -794,9 +799,10 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
               .. "this is a hypothesis, not an identified header version."
           else
             evidence = "Likely C API mismatch. The " .. prefix .. "'" .. path
-              .. "' has a strong undefined import of lua_newuserdatauv. Stock Lua 5.3 "
-              .. "does not provide that "
-              .. "function, so the import likely reflects a build against newer C "
+              .. "' has a strong undefined import of lua_newuserdatauv. This API was "
+              .. "introduced in PUC Lua 5.4 and is not provided by stock PUC Lua 5.1 "
+              .. "through 5.3 or LuaJIT 2.1, so the import likely reflects a build "
+              .. "against newer C "
               .. "API headers. A custom compatibility shim or a dependency could "
               .. "change runtime behavior; this is a hypothesis, not an identified "
               .. "header version."

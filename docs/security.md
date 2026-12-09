@@ -11,6 +11,11 @@ script or package metadata. It reads paths, filesystem metadata and bounded
 native headers or tool output. A result is static evidence, not proof that an
 application will load the module.
 
+The portable source check may briefly copy up to 1 MiB of selected source into
+a private temporary directory so the target interpreter reads the exact bytes
+in binary mode. It removes that directory after the bounded compile check; it
+does not write a cache or modify the selected file.
+
 The interpreter path and system inspection tools are trusted inputs. Do not
 point the CLI at a malicious interpreter. Filesystem state can change while an
 inspection is in progress, and static native parsing cannot establish every

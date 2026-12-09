@@ -131,3 +131,4 @@ provides `make install` and `make uninstall`.
 - [Lua source checks](docs/source-analysis.md)
 - [Security model](docs/security.md)
 - [ABI demo](docs/demo.md)
+- [Testing and parser fuzz smoke](docs/testing.md)

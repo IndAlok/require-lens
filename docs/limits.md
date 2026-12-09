@@ -32,7 +32,7 @@ snapshot.
 | Native header read | 3 seconds, then a 1-second kill grace | A stalled read is `uncertain`. |
 | Selected Lua-file prefix | 64 bytes | Used only to identify and compare a bytecode header; failure is `uncertain`. |
 | Selected Lua source | 1 MiB | Larger files are not compiled; selection remains visible and the result is `uncertain`. |
-| Source compiler process | 5 seconds, 128 output bytes | A timeout or malformed response is `uncertain`; the compiled chunk is never called. |
+| Source compiler process | 5 seconds, 16 KiB response | A timeout or malformed response is `uncertain`; the compiled chunk is never called. |
 | Source file identity | Device, inode, size, modification time and change time where provided | Compared before and after compilation; a mismatch is `uncertain`. Filesystem metadata may have weaker guarantees. |
 | Tool command | 10 seconds, then a 1-second kill grace | A timed-out candidate is `uninspected`; a timed-out symbol check is `uncertain`. |
 
@@ -53,7 +53,9 @@ observe different filesystem state than the original `stat`.
 For a selected regular Lua-path candidate, Require Lens reads at most 64 bytes
 to distinguish a binary chunk from source and compare a supported bytecode
 header. Source files up to 1 MiB are read through the bounded platform helper
-and passed to the target compiler in text-only mode. The helper discards the
+and passed to the target compiler in text-only mode. The portable launcher
+uses a private temporary copy to preserve source bytes across Windows pipes.
+The helper discards the
 compiled function; it never calls the function or passes a bytecode candidate
 to a bytecode loader. See the [bytecode guide](bytecode.md) and [source
 guide](source-analysis.md) for details.

@@ -1,0 +1,20 @@
+# Testing
+
+Run the pinned runtime suite with:
+
+```sh
+make bootstrap
+make test-matrix
+```
+
+`make test` includes a reproducible parser fuzz smoke on each local Lua build.
+Property 29 mutates short seeds in [`tests/fuzz/corpus.lua`](../tests/fuzz/corpus.lua)
+and checks that the ELF header, dynamic-symbol, dynamic-tag, compile-response,
+and source-dependency parsers return bounded result records for malformed input.
+The seed and generator are deterministic so a failure can be reproduced from
+the property name and reported input.
+
+This is a deterministic smoke fuzzer, not coverage-guided fuzzing. It does not
+establish safety for arbitrary-size files or replace longer fuzz campaigns.
+The portable archive tests separately exercise malformed native headers and
+archive extraction boundaries. See [CI](ci.md) for the hosted matrix.

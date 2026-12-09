@@ -36,9 +36,12 @@ do. Differential tests compare the compile result against real `require()` on
 the pinned local runtimes. Modified runtimes can differ.
 
 The Linux shell launcher uses GNU `head` and GNU `timeout` for bounded source
-input and compiler execution. The portable launcher reads a regular file with
-a bounded Python reader and starts the same helper with the target interpreter.
-When the relevant helper, interpreter, or platform mechanism is unavailable,
+input and compiler execution. The portable launcher reads the file with a
+bounded Python reader, writes those bytes to a private temporary directory,
+and passes the temporary file to the target interpreter in binary mode. The
+temporary directory is removed when the compile-only process ends. This avoids
+Windows text-mode conversion of CRLF while keeping the helper's input byte
+count exact. When the helper, interpreter, or platform mechanism is unavailable,
 Require Lens reports uncertainty instead of claiming the source is valid.
 
 ## Literal `require` evidence

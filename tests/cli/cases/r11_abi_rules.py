@@ -27,7 +27,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
                     cpath=str(tree.parent / "?.so"), cwd=tmp)
         report = parse_json_report(proc)
         outcomes.append((proc.returncode, report["outcome"], codes(report)))
-        if version == "5.3.6":
+        if version in ("5.1.5", "5.2.4", "5.3.6", "luajit-2.1"):
             assert proc.returncode == 3
             assert "ABI_IMPORT_HINT" in findings(report)
             assert "lua_newuserdatauv" in findings(report)["ABI_IMPORT_HINT"]["evidence"]

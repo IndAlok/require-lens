@@ -310,9 +310,11 @@ def smoke(lua, extracted, tmp):
         shutil.copyfile(universal, module)
         assert scan("valid", 0)["selected"]["stage"] == "c"
     if has_symbols:
-        imported = "lua_newuserdatauv" if "5.3" in subprocess.check_output(
+        runtime_version = subprocess.check_output(
             [str(lua), "-e", "print(_VERSION)"], env=clean_env, cwd=cwd, text=True
-        ) else "lua_newuserdata"
+        ).strip()
+        imported = "lua_newuserdata" if runtime_version in ("Lua 5.4", "Lua 5.5") \
+            else "lua_newuserdatauv"
         source.write_text(
             "#ifdef _WIN32\n__declspec(dllimport)\n#endif\nextern void " + imported + "(void);\n"
             "#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
