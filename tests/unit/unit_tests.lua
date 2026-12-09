@@ -833,6 +833,21 @@ T.test("U43 v2 redaction replaces module identities consistently", function()
   eq(report.module, "private.root")
 end)
 
+T.test("U44 source dependency scanner counts CR, LF, and CRLF lines", function()
+  local cr = assert(source_deps.scan(
+    "local first = 1\rlocal a = require('cr.only')\r-- skip require('hidden')\r"
+      .. "require('after.comment')\r"))
+  eq(#cr.literal_requires, 2)
+  eq(cr.literal_requires[1].line, 2)
+  eq(cr.literal_requires[2].line, 4)
+
+  local crlf = assert(source_deps.scan(
+    "-- comment\r\nrequire('first')\r\nrequire 'second'\r\n"))
+  eq(#crlf.literal_requires, 2)
+  eq(crlf.literal_requires[1].line, 2)
+  eq(crlf.literal_requires[2].line, 3)
+end)
+
 assert(loadfile(arg[1] .. "/tests/unit/diagnostics_tests.lua"))()(T, eq)
 
 local failures = 0

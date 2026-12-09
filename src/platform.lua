@@ -484,7 +484,8 @@ function Adapter:compile_source(path, expected_size, interpreter, expected_ident
   local dependency_flag = include_dependencies and " REQUIRE_LENS_SOURCE_DEPENDENCIES=1" or ""
   local command = "unset LUA_INIT LUA_INIT_5_0 LUA_INIT_5_1 LUA_INIT_5_2 "
     .. "LUA_INIT_5_3 LUA_INIT_5_4 LUA_INIT_5_5 LUA_INIT_5_6 LUA_INIT_5_7 "
-    .. "LUA_INIT_5_8 LUA_INIT_5_9 REQUIRE_LENS_SOURCE_DEPENDENCIES; LC_ALL=C "
+    .. "LUA_INIT_5_8 LUA_INIT_5_9 REQUIRE_LENS_SOURCE_DEPENDENCIES "
+    .. "REQUIRE_LENS_SOURCE_FILE; LC_ALL=C "
     .. util.shellquote(self.head_path)
     .. " -c " .. tostring(BUDGET.source_bytes + 1) .. " -- "
     .. util.shellquote(path) .. " 2>/dev/null | REQUIRE_LENS_SOURCE_SIZE=" .. size

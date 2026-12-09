@@ -49,7 +49,7 @@ if expected == nil or expected < 0 or expected ~= math.floor(expected) then
 end
 if expected > MAX_BYTES then finish("LIMIT") end
 
-local source_file = type(arg) == "table" and arg[1] or nil
+local source_file = os.getenv("REQUIRE_LENS_SOURCE_FILE")
 local source
 if type(source_file) == "string" and source_file ~= "" then
   local input = io.open(source_file, "rb")

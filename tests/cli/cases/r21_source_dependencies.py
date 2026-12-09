@@ -62,6 +62,24 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     subcases.append({"id": "R21.lexical", "status": "pass",
                      "detail": "literal require evidence is bounded, incomplete, and non-executing"})
 
+    line_source = tree / "line_endings.lua"
+    line_source.write_bytes(
+        b"local first = 1\rlocal a = require('cr.only')\r"
+        b"-- require('hidden')\rrequire('after.comment')\r"
+    )
+    line_report = lens(
+        version, "line_endings", lua_path=str(tree / "?.lua"),
+        cpath=str(tmp / "empty/?.so"), cwd=tmp,
+        extra_args=["--source-dependencies"],
+    )
+    assert line_report.returncode == 0, (line_report.stdout, line_report.stderr)
+    line_analysis = parse_json_report(line_report)["source_analysis"]
+    assert [(item["module"], item["line"]) for item in line_analysis["literal_requires"]] == [
+        ("cr.only", 2), ("after.comment", 4)
+    ]
+    subcases.append({"id": "R21.lines", "status": "pass",
+                     "detail": "CR-only line comments and literal locations match source lines"})
+
     invalid_tree = tmp / "invalid"
     invalid_tree.mkdir()
     (invalid_tree / "broken.lua").write_text("local = 1\n")

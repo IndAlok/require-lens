@@ -243,7 +243,8 @@ def compile_source(path, expected_size, expected_identity, lua, probe_path, base
     env = base_env.copy()
     for name in tuple(env):
         if re.fullmatch(r"LUA_INIT(?:_5_[0-9])?", name) \
-                or name == "REQUIRE_LENS_SOURCE_DEPENDENCIES":
+                or name in ("REQUIRE_LENS_SOURCE_DEPENDENCIES",
+                            "REQUIRE_LENS_SOURCE_FILE"):
             del env[name]
     env["REQUIRE_LENS_SOURCE_SIZE"] = str(expected_size)
     if include_dependencies:
@@ -253,7 +254,8 @@ def compile_source(path, expected_size, expected_identity, lua, probe_path, base
             source_path = Path(directory) / "candidate.lua"
             with source_path.open("xb") as transfer:
                 transfer.write(data)
-            with subprocess.Popen([str(lua), "--", str(probe_path), str(source_path)],
+            env["REQUIRE_LENS_SOURCE_FILE"] = str(source_path)
+            with subprocess.Popen([str(lua), "--", str(probe_path)],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, env=env) as child:
                 try:
@@ -262,8 +264,11 @@ def compile_source(path, expected_size, expected_identity, lua, probe_path, base
                     child.kill()
                     child.communicate()
                     return "unknown", "compile-only check exceeded its time limit"
-            if child.returncode != 0 or len(output) > SOURCE_RESULT_LIMIT:
-                return "unknown", "compile-only process returned an invalid result"
+            if child.returncode != 0:
+                return "unknown", "compile-only process exited with status " \
+                    + str(child.returncode)
+            if len(output) > SOURCE_RESULT_LIMIT:
+                return "unknown", "compile-only process exceeded its response limit"
     except OSError:
         return "unknown", "target interpreter could not start the compile-only check"
 

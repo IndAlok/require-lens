@@ -62,11 +62,23 @@ local function lexical_scan(source)
   local truncated = false
 
   local function advance(last)
-    while true do
-      local newline = source:find("\n", index, true)
-      if newline == nil or newline > last then break end
-      line = line + 1
-      index = newline + 1
+    local cursor = index
+    while cursor <= last do
+      local byte = source:byte(cursor)
+      if byte == 13 then
+        line = line + 1
+        if source:byte(cursor + 1) == 10 then
+          if cursor + 1 <= last then
+            cursor = cursor + 1
+          else
+            last = last + 1
+            cursor = cursor + 1
+          end
+        end
+      elseif byte == 10 then
+        line = line + 1
+      end
+      cursor = cursor + 1
     end
     index = last + 1
   end
@@ -88,6 +100,10 @@ local function lexical_scan(source)
           advance(close_start + #closing - 1)
         else
           local newline = source:find("\n", body_start, true)
+          local carriage = source:find("\r", body_start, true)
+          if newline == nil or (carriage ~= nil and carriage < newline) then
+            newline = carriage
+          end
           if newline == nil then
             advance(length)
           else
