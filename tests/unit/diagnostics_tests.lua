@@ -254,6 +254,59 @@ return function(T, eq)
     end)
   end)
 
+  T.test("U45 snapshots bound public strings, names, and raw table scans", function()
+    local package_table = rawget(_G, "package")
+    local original_path = rawget(package_table, "path")
+    local original_loaded = rawget(package_table, "loaded")
+    local original_version = rawget(_G, "_VERSION")
+    local ok, err = pcall(function()
+      local loaded = { "not a module key", "still not a module key", "third key" }
+      rawset(package_table, "loaded", loaded)
+      rawset(package_table, "path", string.rep("p", 65537))
+      local report = diagnostics.snapshot({ entry_limit = 2 })
+      eq(#report.package.path, 65536)
+      eq(report.package.path_truncated, true)
+      eq(report.limits.loaded_truncated, true)
+      eq(report.limits.truncated, true)
+
+      loaded = {}
+      loaded[string.rep("k", 4097)] = true
+      rawset(package_table, "loaded", loaded)
+      report = diagnostics.snapshot({ entry_limit = 10 })
+      eq(#report.package.loaded, 0)
+      eq(report.limits.loaded_truncated, true)
+      eq(report.limits.truncated, true)
+
+      loaded = {}
+      for index = 1, 257 do
+        local suffix = tostring(index)
+        loaded[string.rep("n", 4096 - #suffix) .. suffix] = true
+      end
+      rawset(package_table, "loaded", loaded)
+      report = diagnostics.snapshot({ entry_limit = 1000 })
+      eq(#report.package.loaded, 256)
+      eq(report.limits.loaded_truncated, true)
+
+      rawset(package_table, "path", original_path)
+      rawset(package_table, "loaded", {})
+      rawset(_G, "_VERSION", { secret = "not serialized" })
+      report = diagnostics.snapshot({ entry_limit = 10 })
+      eq(report.runtime.version_type, "table")
+      eq(report.runtime.version, nil)
+      eq(report.limits.truncated, false)
+
+      rawset(_G, "_VERSION", string.rep("v", 257))
+      report = diagnostics.snapshot({ entry_limit = 10 })
+      eq(#report.runtime.version, 256)
+      eq(report.runtime.version_truncated, true)
+      eq(report.limits.truncated, true)
+    end)
+    rawset(package_table, "path", original_path)
+    rawset(package_table, "loaded", original_loaded)
+    rawset(_G, "_VERSION", original_version)
+    assert(ok, err)
+  end)
+
   T.test("U24 full trace records nested require calls", function()
     local outer_name = module_name .. ".outer"
     local inner_name = module_name .. ".inner"

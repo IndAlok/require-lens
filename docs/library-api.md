@@ -27,11 +27,14 @@ local probe = rl.probe_searchers("app.module", { include_messages = true })
 | `adapters()` | Returns registered adapter metadata and available operation names without running callbacks. |
 | `run_adapter(id, operation, input, options)` | Runs one registered callback only when `options.allow_execution = true`; returns bounded, JSON-compatible output or an explicit error outcome. |
 
-Options are bounded: snapshots default to 4,096 named entries; probes inspect
-up to 256 searchers; traces record up to 4,096 events and observe nesting to a
-depth of 64. Each limit can be adjusted within a hard maximum. Event strings
-are capped at 4,096 bytes. Error and miss text is omitted unless
-`include_messages = true`; custom messages can contain private data.
+Options are bounded: snapshots default to 4,096 raw table entries; probes
+inspect up to 256 searchers; traces record up to 4,096 events and observe
+nesting to a depth of 64. Each limit can be adjusted within a hard maximum.
+Package `path` and `cpath` strings are capped at 65,536 bytes; module names
+are capped at 4,096 bytes each and 1 MiB per loaded/preload table. Oversized
+names are omitted and mark the snapshot as truncated. Event strings are capped
+at 4,096 bytes. Error and miss text is omitted unless `include_messages = true`;
+custom messages can contain private data.
 
 ## Execution and limits
 

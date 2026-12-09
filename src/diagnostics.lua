@@ -23,6 +23,9 @@ local raise = error
 local M = { API_VERSION = 1 }
 local ADAPTER_API_VERSION = 1
 local ADAPTER_LIMIT = 32
+local SNAPSHOT_STRING_LIMIT = 65536
+local SNAPSHOT_NAME_LIMIT = 4096
+local SNAPSHOT_NAME_BYTES = 1024 * 1024
 local ADAPTER_CALLBACKS = {
   "identify", "snapshot", "inspect", "enrich", "cache", "findings",
 }
@@ -170,6 +173,12 @@ local function max_entries(options)
   return bounded_integer(field_options(options, "entry_limit"), 4096, 100000)
 end
 
+local function bounded_string(value, limit)
+  if type_value(value) ~= "string" then return nil, false end
+  if #value > limit then return string_sub(value, 1, limit), true end
+  return value, false
+end
+
 local function package_field(package_table)
   local jit_table = rawget_value(globals, "jit")
   local jit_version = type_value(jit_table) == "table"
@@ -239,24 +248,33 @@ local function function_description(value, include_debug_metadata)
 end
 
 local function collect_named(table_value, limit)
-  local result, count, truncated = {}, 0, false
+  local result, count, scanned, bytes, truncated = {}, 0, 0, 0, false
   if type_value(table_value) ~= "table" then return result, false end
   local key, value = next_value(table_value)
   while key ~= nil do
+    scanned = scanned + 1
+    if scanned > limit then
+      truncated = true
+      break
+    end
     if type_value(key) == "string" then
       count = count + 1
-      if #result < limit then
-        result[#result + 1] = {
-          name = key,
-          value_type = type_value(value),
-          truthy = value ~= false,
-        }
-      else
+      if #key > SNAPSHOT_NAME_LIMIT or bytes + #key > SNAPSHOT_NAME_BYTES then
         truncated = true
         break
       end
+      bytes = bytes + #key
+      result[#result + 1] = {
+        name = key,
+        value_type = type_value(value),
+        truthy = value ~= false,
+      }
     end
     key, value = next_value(table_value, key)
+    if scanned >= limit and key ~= nil then
+      truncated = true
+      break
+    end
   end
   sort(result, function(a, b) return a.name < b.name end)
   return result, truncated, count
@@ -306,11 +324,22 @@ function M.snapshot(options)
   local jit_table = rawget_value(globals, "jit")
   local jit_version = type_value(jit_table) == "table"
     and rawget_value(jit_table, "version") or nil
+  local raw_version = rawget_value(globals, "_VERSION")
+  local version, version_truncated = bounded_string(raw_version, 256)
+  local implementation, implementation_truncated
+  if type_value(jit_version) == "string" then
+    implementation, implementation_truncated = bounded_string(jit_version, 256)
+  else
+    implementation = version
+    implementation_truncated = version_truncated
+  end
   local runtime = {
-    version = rawget_value(globals, "_VERSION"),
-    implementation = type_value(jit_version) == "string" and jit_version or nil,
+    version = version,
+    version_type = type_value(raw_version),
+    version_truncated = version_truncated or nil,
+    implementation = implementation,
+    implementation_truncated = implementation_truncated or nil,
   }
-  if runtime.implementation == nil then runtime.implementation = runtime.version end
 
   local state = {
     schema_version = 1,
@@ -320,11 +349,15 @@ function M.snapshot(options)
     limitations = {
       "Only public package-table fields are observed; the runtime registry may hold different tables.",
       "CWD, environment values and native loader state are not queried.",
+      "Runtime and package strings are bounded; truncated fields are marked.",
       "Loaded and preloaded values are represented by type and truthiness only.",
       "Registered adapter metadata is listed without invoking adapter callbacks.",
     },
     adapters = adapter_listing(),
-    limits = { entry_limit = limit, truncated = false },
+    limits = {
+      entry_limit = limit,
+      truncated = version_truncated or implementation_truncated,
+    },
   }
 
   if type_value(package_table) ~= "table" then
@@ -335,9 +368,18 @@ function M.snapshot(options)
   local path = rawget_value(package_table, "path")
   local cpath = rawget_value(package_table, "cpath")
   local config = rawget_value(package_table, "config")
-  if type_value(path) == "string" then state.package.path = path end
-  if type_value(cpath) == "string" then state.package.cpath = cpath end
-  if type_value(config) == "string" then state.package.config = config end
+  state.package.path_type = type_value(path)
+  state.package.cpath_type = type_value(cpath)
+  state.package.config_type = type_value(config)
+  local path_value, path_truncated = bounded_string(path, SNAPSHOT_STRING_LIMIT)
+  local cpath_value, cpath_truncated = bounded_string(cpath, SNAPSHOT_STRING_LIMIT)
+  local config_value, config_truncated = bounded_string(config, 4096)
+  if path_value ~= nil then state.package.path = path_value end
+  if cpath_value ~= nil then state.package.cpath = cpath_value end
+  if config_value ~= nil then state.package.config = config_value end
+  if path_truncated then state.package.path_truncated = true end
+  if cpath_truncated then state.package.cpath_truncated = true end
+  if config_truncated then state.package.config_truncated = true end
 
   local searcher_info = describe_searchers(
     package_table, limit, field_options(options, "include_debug_metadata") == true)
@@ -350,6 +392,8 @@ function M.snapshot(options)
     or searcher_info.tail_scan_truncated
     or state.limits.loaded_truncated == true
     or state.limits.preload_truncated == true
+    or path_truncated or cpath_truncated or config_truncated
+    or version_truncated or implementation_truncated
   return state
 end
 
