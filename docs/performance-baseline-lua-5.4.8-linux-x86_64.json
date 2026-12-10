@@ -1,0 +1,198 @@
+{
+  "cases": [
+    {
+      "max_ms": 64.988,
+      "median_ms": 64.341,
+      "median_ms_per_operation": 64.341,
+      "median_output_bytes": 1301,
+      "min_ms": 64.075,
+      "name": "basic_static_resolution",
+      "operations_per_sample": 1,
+      "p95_ms": 64.988,
+      "peak_rss_kib": 3172,
+      "samples": 7
+    },
+    {
+      "max_ms": 3.892,
+      "median_ms": 1.712,
+      "median_ms_per_operation": 1.712,
+      "median_output_bytes": 58,
+      "min_ms": 1.631,
+      "name": "package_searchpath_baseline",
+      "operations_per_sample": 1,
+      "p95_ms": 3.892,
+      "peak_rss_kib": 376,
+      "samples": 7
+    },
+    {
+      "max_ms": 419.471,
+      "median_ms": 314.531,
+      "median_ms_per_operation": 314.531,
+      "median_output_bytes": 8044,
+      "min_ms": 264.486,
+      "name": "long_search_path_48_templates",
+      "operations_per_sample": 1,
+      "p95_ms": 419.471,
+      "peak_rss_kib": 3324,
+      "samples": 7
+    },
+    {
+      "max_ms": 318.109,
+      "median_ms": 215.441,
+      "median_ms_per_operation": 215.441,
+      "median_output_bytes": 5405,
+      "min_ms": 164.393,
+      "name": "repeated_missing_candidates_32_templates",
+      "operations_per_sample": 1,
+      "p95_ms": 318.109,
+      "peak_rss_kib": 3040,
+      "samples": 7
+    },
+    {
+      "max_ms": 928.38,
+      "median_ms": 578.126,
+      "median_ms_per_operation": 115.625,
+      "median_output_bytes": 6605,
+      "min_ms": 473.693,
+      "name": "five_separate_module_checks",
+      "operations_per_sample": 5,
+      "p95_ms": 928.38,
+      "peak_rss_kib": 3216,
+      "samples": 7
+    },
+    {
+      "max_ms": 167.154,
+      "median_ms": 114.399,
+      "median_ms_per_operation": 114.399,
+      "median_output_bytes": 534,
+      "min_ms": 114.361,
+      "name": "environment_snapshot_comparison",
+      "operations_per_sample": 1,
+      "p95_ms": 167.154,
+      "peak_rss_kib": 15108,
+      "samples": 7
+    },
+    {
+      "max_ms": 4.186,
+      "median_details": {
+        "module_load_cpu_ms": 0.394,
+        "trace_events": 0.0
+      },
+      "median_ms": 3.92,
+      "median_ms_per_operation": 3.92,
+      "median_output_bytes": 14,
+      "min_ms": 1.624,
+      "name": "source_require_plain_24_modules",
+      "operations_per_sample": 1,
+      "p95_ms": 4.186,
+      "peak_rss_kib": 376,
+      "samples": 7
+    },
+    {
+      "max_ms": 16.182,
+      "median_details": {
+        "module_load_cpu_ms": 1.391,
+        "trace_events": 145.0
+      },
+      "median_ms": 8.649,
+      "median_ms_per_operation": 8.649,
+      "median_output_bytes": 16,
+      "min_ms": 8.007,
+      "name": "source_require_with_load_trace_24_modules",
+      "operations_per_sample": 1,
+      "p95_ms": 16.182,
+      "peak_rss_kib": 424,
+      "samples": 7
+    },
+    {
+      "max_ms": 466.251,
+      "median_ms": 417.442,
+      "median_ms_per_operation": 417.442,
+      "median_output_bytes": 12984,
+      "min_ms": 365.223,
+      "name": "recursive_dependency_graph_large_report",
+      "operations_per_sample": 1,
+      "p95_ms": 466.251,
+      "peak_rss_kib": 3336,
+      "samples": 7
+    },
+    {
+      "max_ms": 115.181,
+      "median_ms": 64.463,
+      "median_ms_per_operation": 64.463,
+      "median_output_bytes": 1441,
+      "min_ms": 64.212,
+      "name": "native_symbol_inspection",
+      "operations_per_sample": 1,
+      "p95_ms": 115.181,
+      "peak_rss_kib": 3172,
+      "samples": 7
+    },
+    {
+      "max_ms": 115.2,
+      "median_ms": 64.163,
+      "median_ms_per_operation": 64.163,
+      "median_output_bytes": 1950,
+      "min_ms": 64.047,
+      "name": "embedded_dependency_candidates",
+      "operations_per_sample": 1,
+      "p95_ms": 115.2,
+      "peak_rss_kib": 3260,
+      "samples": 7
+    },
+    {
+      "max_ms": 114.309,
+      "median_ms": 64.249,
+      "median_ms_per_operation": 64.249,
+      "median_output_bytes": 1960,
+      "min_ms": 64.117,
+      "name": "large_native_binary_16MiB",
+      "operations_per_sample": 1,
+      "p95_ms": 114.309,
+      "peak_rss_kib": 3216,
+      "samples": 7
+    },
+    {
+      "max_ms": 65.605,
+      "median_ms": 32.636,
+      "median_ms_per_operation": 32.636,
+      "median_output_bytes": 1102,
+      "min_ms": 32.051,
+      "name": "previous_v1.0.0_basic_resolution",
+      "operations_per_sample": 1,
+      "p95_ms": 65.605,
+      "peak_rss_kib": 2592,
+      "samples": 7
+    }
+  ],
+  "cli": "require-lens 1.0.0",
+  "configuration": {
+    "compiler": "cc",
+    "repetitions": 7,
+    "rss_measurement": "10ms Linux /proc VmHWM polling for direct process",
+    "timeout_seconds": 45.0,
+    "warmup_samples": 1
+  },
+  "host": {
+    "kernel": "6.12.115+deb13.1-amd64",
+    "machine": "x86_64",
+    "python": "3.13.5",
+    "system": "Linux"
+  },
+  "measured_at_utc": "2026-12-10T13:59:24.372939+00:00",
+  "notes": [
+    "Wall time includes fresh process startup; RSS is collected in a separate pass and does not affect timings.",
+    "RSS is collected during one extra untimed pass; it is the direct process's kernel-maintained high-water mark and excludes child processes.",
+    "Filesystem caches are warmed once per case; each measured Lua/CLI process is fresh.",
+    "The comparison baseline is the local v1.0.0 git tag, not a hosted release artifact.",
+    "Tracing benchmarks execute only generated local Lua fixtures.",
+    "The CLI currently checks one module per invocation; the five-module case measures five invocations."
+  ],
+  "runtime": "Lua 5.4.8  Copyright (C) 1994-2025 Lua.org, PUC-Rio",
+  "schema_version": 1,
+  "source": {
+    "revision": "71fa954f03bc49173ca358c215c108069052c878",
+    "working_tree_clean": true
+  },
+  "version": "1.0.0"
+}
