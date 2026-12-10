@@ -121,6 +121,34 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     subcases.append({"id": "R23.depth-bound", "status": "pass",
                      "detail": "depth one stops before scanning child sources"})
 
+    loaded = lens(
+        version, "math", lua_path=lua_path, cpath=str(empty / "?.so"), cwd=tmp,
+        extra_args=["--dependency-graph-depth", "1"],
+    )
+    assert loaded.returncode == 0
+    loaded_report = parse_json_report(loaded)
+    loaded_graph = loaded_report["dependency_graph"]
+    assert loaded_report["selected"] == {"stage": "loaded"}
+    assert loaded_graph["nodes"][0]["status"] == "loaded"
+    assert loaded_graph["nodes"][0]["scan_status"] == "not-applicable"
+    assert loaded_graph["source_scans"] == 0 and loaded_graph["edges"] == []
+    subcases.append({"id": "R23.loaded", "status": "pass",
+                     "detail": "already-loaded root is preserved without a source scan"})
+
+    (tree / "invalid_root.lua").write_text("local = invalid Lua\n", encoding="utf-8")
+    invalid_root = lens(
+        version, "invalid_root", lua_path=lua_path, cpath=str(empty / "?.so"), cwd=tmp,
+        extra_args=["--dependency-graph-depth", "2"],
+    )
+    assert invalid_root.returncode == 1
+    invalid_report = parse_json_report(invalid_root)
+    invalid_graph = invalid_report["dependency_graph"]
+    assert invalid_report["outcome"] == "blocked"
+    assert len(invalid_graph["nodes"]) == 1 and invalid_graph["edges"] == []
+    assert invalid_graph["nodes"][0]["scan_status"] == "unavailable"
+    subcases.append({"id": "R23.invalid-root-source", "status": "pass",
+                     "detail": "syntax-invalid root is blocked and yields no guessed edges"})
+
     (tree / "bad_root.lua").write_text('require("bad_child")\nreturn true\n', encoding="utf-8")
     (tree / "bad_child.lua").write_text("local = invalid Lua\n", encoding="utf-8")
     bad_child = lens(
