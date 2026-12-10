@@ -43,7 +43,7 @@ local function dependency_analysis(detail)
     for item in (encoded_items .. ","):gmatch("(.-),") do
       local line_text, hex = item:match("^([1-9][0-9]*):([0-9a-f]+)$")
       local line = line_text and tonumber(line_text) or nil
-      if line == nil or line > M.MAX_BYTES + 1 or #hex % 2 ~= 0
+      if line == nil or line > M.MAX_BYTES + 1 or #hex > 510 or #hex % 2 ~= 0
         or #dependencies >= M.MAX_LITERAL_CALLS then
         return nil
       end
@@ -71,36 +71,39 @@ local function dependency_analysis(detail)
 end
 
 function M.from_status(status, detail)
+  if detail ~= nil and (type(detail) ~= "string" or #detail > M.MAX_RESULT_BYTES) then
+    return { kind = "unavailable", reason = "invalid compiler response" }
+  end
+  local empty = detail == nil or detail == ""
   if status == "OK-DEPS" or status == "deps" then
     local analysis = dependency_analysis(detail or "")
     if analysis == nil then
-      return { kind = "ok", analysis = { status = "unavailable",
-        reason = "invalid dependency-scan response" } }
+      return { kind = "unavailable", reason = "invalid dependency-scan response" }
     end
     return { kind = "ok", analysis = analysis }
   end
-  if status == "OK-DEPS-ERROR" or status == "deps-error" then
+  if (status == "OK-DEPS-ERROR" or status == "deps-error") and empty then
     return { kind = "ok", analysis = { status = "unavailable",
       reason = "the packaged dependency scanner could not run" } }
   end
 
-  if status == "OK" or status == "ok" then
+  if (status == "OK" or status == "ok") and empty then
     return { kind = "ok" }
   end
   if status == "SYNTAX" or status == "syntax" then
-    local line = type(detail) == "string" and tonumber(detail) or nil
-    if line ~= nil and (line < 1 or line > 1000000000 or line ~= math.floor(line)) then
-      line = nil
+    if empty then return { kind = "syntax_error" } end
+    if #detail <= 9 and detail:match("^[1-9][0-9]*$") then
+      return { kind = "syntax_error", line = tonumber(detail) }
     end
-    return { kind = "syntax_error", line = line }
+    return { kind = "unavailable", reason = "invalid compiler response" }
   end
-  if status == "LIMIT" or status == "limit" then
+  if (status == "LIMIT" or status == "limit") and empty then
     return { kind = "too_large" }
   end
   if status == "UNKNOWN" or status == "unknown" then
     return { kind = "unavailable", reason = detail or "source inspection was inconclusive" }
   end
-  if status == "CHANGED" or status == "changed" then
+  if (status == "CHANGED" or status == "changed") and empty then
     return { kind = "changed" }
   end
   return { kind = "unavailable", reason = "source compiler returned an invalid result" }

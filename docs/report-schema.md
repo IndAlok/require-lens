@@ -1,6 +1,18 @@
-# Require Lens report schema v1
+# Report formats
 
-Every diagnosis produces one in-memory report. The text renderer and the JSON
+Choose a schema by command and version, not by the version number alone:
+
+- Default static diagnosis: [v1](schemas/require-lens-report-v1.schema.json).
+  Source dependency reports use the static schemas described below.
+- `--native-dependencies`: [native dependency report](schemas/require-lens-native-dependencies-v2.schema.json).
+- `--snapshot`: [context snapshot v2](schemas/require-lens-snapshot-v2.schema.json).
+  `--compare-snapshots`: [comparison v1](schemas/require-lens-snapshot-comparison-v1.schema.json).
+- `--doctor`, `--probe-searchers`, `--trace-load`: [observation v1](schemas/require-lens-observation-v1.schema.json).
+- `--modules`: [batch v1](schemas/require-lens-batch-v1.schema.json); each entry carries a static report.
+
+## Static diagnosis v1
+
+Each static diagnosis produces one in-memory report. The text renderer and the JSON
 renderer consume that same report. JSON output is one object followed by a
 newline. It has no timestamps, process identifiers, host names or build-host
 paths, so two identical runs are byte-identical.
@@ -227,3 +239,7 @@ for brevity and is not a complete schema-valid report.
 Portable header inspection may emit `NATIVE_MISMATCH` for an observed format,
 architecture or shared-library type mismatch. Viable or unrecognized headers
 with unverified exports use the existing `INSPECTION_LIMIT` code and exit 3.
+
+The [native dependency report](native-dependencies.md) is a separate
+[versioned schema](schemas/require-lens-native-dependencies-v2.schema.json),
+not a new version of the static report.

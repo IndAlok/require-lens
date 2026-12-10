@@ -147,7 +147,7 @@ M._looks_like_error = looks_like_error
 
 -- Parse captured `readelf --wide --dyn-syms` output. `wanted` is a set of
 -- bare symbol names to retain; `declared` counts are checked explicitly.
-function M.parse_dynsyms(result, wanted)
+function M.parse_dynsyms(result, wanted, import_limit)
   if result == nil then
     return { ok = false, reason = "readelf was not run" }
   end
@@ -183,7 +183,7 @@ function M.parse_dynsyms(result, wanted)
   local declared = 0
   local saw_dynsym = false
   local saw_columns = false
-  local rows = {}
+  local rows, parsed, imports, limited = {}, 0, 0, false
   local in_rows = false
   for line in (output .. "\n"):gmatch("(.-)\n") do
     local count = line:match("^Symbol table '%.dynsym' contains (%d+) entries:")
@@ -200,12 +200,22 @@ function M.parse_dynsyms(result, wanted)
       else
         local num, value, size, typ, bind, vis, ndx, name = line:match(ROW_PATTERN)
         if num ~= nil then
+          parsed = parsed + 1
           local bare, version = strip_version(name)
-          rows[#rows + 1] = {
+          if version then version = version:gsub(" %(%d+%)$", "") end
+          local keep = wanted[bare]
+          if not keep and import_limit and ndx == "UND" and bind == "GLOBAL" and bare ~= "" then
+            if imports < import_limit then imports = imports + 1; keep = true
+            else limited = true end
+          end
+          if keep and (#bare > 1024 or (version and #version > 256) or #rows >= 1024) then
+            return { ok = false, reason = "dynamic symbol evidence exceeded its budget" }
+          end
+          if keep then rows[#rows + 1] = {
             num = tonumber(num), value = value, size = tonumber(size),
             type = typ, bind = bind, vis = vis, ndx = ndx,
             name = bare, version = version,
-          }
+          } end
         else
           return { ok = false, reason = "unparseable readelf symbol row: " .. line }
         end
@@ -215,21 +225,15 @@ function M.parse_dynsyms(result, wanted)
   if not saw_dynsym or not saw_columns then
     return { ok = false, reason = "readelf output has no usable .dynsym table" }
   end
-  if #rows ~= declared then
+  if parsed ~= declared then
     return {
       ok = false,
       reason = "readelf declared " .. declared .. " dynamic symbols but "
-        .. #rows .. " rows were decoded",
+        .. parsed .. " rows were decoded",
     }
   end
 
-  local kept = {}
-  for _, row in ipairs(rows) do
-    if wanted[row.name] then
-      kept[#kept + 1] = row
-    end
-  end
-  return { ok = true, rows = kept, declared = declared, parsed = #rows }
+  return { ok = true, rows = rows, declared = declared, parsed = parsed, limited = limited }
 end
 
 local DYNAMIC_LINE_LIMIT = 8192
@@ -285,7 +289,7 @@ end
 local function dynamic_string(value, prefix, allow_empty)
   local contents = value:match("^" .. prefix .. "%s*%[(.*)%]%s*$")
   if contents == nil or (#contents == 0 and not allow_empty) then return nil end
-  if #contents > DYNAMIC_STRING_LIMIT then return nil end
+  if #contents > DYNAMIC_STRING_LIMIT or contents:find("[%z\1-\31\127]") then return nil end
   return contents
 end
 
@@ -449,12 +453,16 @@ local function replace_origin_tokens(value, origin)
   return expanded
 end
 
+M.expand_origin = replace_origin_tokens
+
 local function absolute_directory(path)
   if type(path) ~= "string" or path:sub(1, 1) ~= "/" then return nil end
   local directory = path:match("^(.*)/[^/]*$")
   if directory == "" then return "/" end
   return directory
 end
+
+M.absolute_directory = absolute_directory
 
 local function split_path_list(value)
   local parts = {}
@@ -584,7 +592,7 @@ function M.is_public_entry(row)
     and (row.bind == "GLOBAL" or row.bind == "WEAK")
     and row.type == "FUNC"
     and (row.vis == "DEFAULT" or row.vis == "PROTECTED")
-    and row.version == nil
+    and (row.version == nil or row.version:sub(1, 2) == "@@")
 end
 
 function M.classify_symbol(row)
@@ -625,7 +633,7 @@ function M.find_entry(rows, primary, fallback)
     return { status = "ok", entry = primary, primary_status = primary_status,
              fallback_status = fallback_status }
   end
-  if fallback_status == "ok" then
+  if fallback_status == "ok" and primary_status ~= "unusual" then
     return { status = "ok", entry = fallback, primary_status = primary_status,
              fallback_status = fallback_status }
   end

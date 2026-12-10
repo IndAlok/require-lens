@@ -23,7 +23,7 @@ snapshot.
 | --- | ---: | --- |
 | Module name | 255 bytes | Longer names are usage errors (exit 2). |
 | Templates per stage | 256 | Later templates in that stage are not inspected. If the cutoff is before any established winner it is relevant; after a winner it is only shadow evidence. |
-| Candidate path | 4096 bytes | Recorded as `uninspected`; Linux cannot open it, so it cannot be the winner. |
+| Candidate path | 4096 bytes | The candidate stays `uninspected`; the report gives the expanded byte length instead of allocating or probing the oversized path. |
 | Native candidate size | 64 MiB | ELF/symbol inspection is skipped and the result is `uncertain`. |
 | Captured readelf output | 2 MiB | Output is truncated and symbol inspection is `uncertain`. |
 | Parsed ELF dynamic tags | 8192 output lines, 4096 tags, 64 `DT_NEEDED` names, 16 `DT_RPATH` and 16 `DT_RUNPATH` entries, 64 KiB of strings | Additional or oversized declarations make the supplemental metadata unavailable; they do not change an established module selection. |
@@ -67,15 +67,18 @@ Without `head`, selected Lua-file bytecode/source checks and native header
 checks are unavailable, so the result is uncertain when a check is relevant.
 Without `readelf`, native symbol checks are unavailable. Tools are
 resolved only from `/usr/bin:/bin`,
-or from `REQUIRE_LENS_TOOL_PATH` when deliberately set. They are checked with
-`--version`. Inspection commands run through GNU `timeout`, use `LC_ALL=C`, an
+or from the absolute directories in `REQUIRE_LENS_TOOL_PATH` when deliberately
+set. Relative entries are ignored. GNU `head` and `readelf` are identified
+once, on first use. Tool identity comes from `--version`; the initial timeout
+probe itself relies on the trusted launcher returning. Inspection commands run
+through GNU `timeout`, use `LC_ALL=C`, an
 option terminator and single-quoted byte-exact arguments. The selected
 interpreter and any tools named in `REQUIRE_LENS_TOOL_PATH` are trusted inputs;
 this is a time limit, not an OS sandbox.
 
-The Linux shell backend also records direct ELF dynamic declarations when
+The Linux backends also record direct ELF dynamic declarations when
 `readelf` can parse them. `DT_NEEDED`, SONAME, RPATH/RUNPATH and `NODEFLIB` are
 evidence from the selected object; they do not establish which dependency
 provider the system loader will choose, whether a dependency is present, or
 whether the module will load. Require Lens does not run `ldd` or recreate the
-dynamic linker. This metadata is not yet available in the portable backend.
+dynamic linker. The opt-in [native candidate graph](native-dependencies.md) follows bounded ELF, Mach-O and PE candidates; it does not determine actual runtime provider selection.

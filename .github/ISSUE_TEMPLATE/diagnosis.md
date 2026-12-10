@@ -1,33 +1,30 @@
 ---
 name: Module diagnosis
-about: A require/loading failure diagnosed with Require Lens
+about: A module lookup or loading failure
 title: "[diagnosis] "
-labels: ["needs-triage"]
+labels: question
 ---
 
-## What happened
+## environment
 
-Describe the module, the interpreter version and what you expected.
+Which module failed? Give the Require Lens version, interpreter build, OS,
+architecture and how the module was installed. Use a public fixture name if
+the real name is private.
 
-## Redacted report
+## static result
 
-Paste the JSON from `require-lens --lua /path/to/lua --format json MODULE`.
-Follow `docs/redaction.md` first. Keep symbol names and the selected path's
-file name, but remove home directories, private project names and
-credentials.
+Which search stage, candidate or finding needs an explanation? If useful,
+quote the relevant lines from:
 
-```json
-{}
+```sh
+require-lens --lua /path/to/lua --redact MODULE
 ```
 
-## Environment
+Review the excerpt before posting. Redaction does not remove every module
+name or secret. Do not attach full logs, environment dumps or private files.
 
-- OS/architecture:
-- Require Lens version:
-- Interpreter source (distribution, built from source, rock tree):
-- Install command or build steps:
+## observed result
 
-## Real error
-
-Paste the error from actually running `require` with the same interpreter and
-environment, if available. This is separate evidence from the static report.
+If you already tried the module with the same interpreter, what happened?
+Quote the relevant error or describe the difference. A static report is
+enough to ask a question; do not run untrusted code to complete this section.

@@ -101,8 +101,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
         proc = lens(version, "prefixed", lua_path=prelude_env["LUA_PATH"],
                     cpath=env["LUA_CPATH"],
                     env_extra={"RL_BYTECODE_MARKER": str(marker)}, cwd=tmp)
-        rejected_outcome = "blocked" if puc or label != "bom" else "uncertain"
-        expected_exit = 0 if should_load else (1 if rejected_outcome == "blocked" else 3)
+        expected_exit = 0 if should_load else 1
         assert proc.returncode == expected_exit, (
             version, label, proc.returncode, proc.stdout.decode(errors="replace"),
             proc.stderr.decode(errors="replace"))
@@ -112,17 +111,12 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
         detected = finding is not None and "bytecode header" in finding["evidence"].lower()
         assert detected == should_load, (version, label, finding)
         if not should_load:
-            assert report["outcome"] == rejected_outcome, (version, label, report)
-            if rejected_outcome == "blocked":
-                assert finding is not None, (version, label, report)
-                assert "compiler rejects" in finding["evidence"].lower(), finding
-            else:
-                limit = next(item for item in report["findings"]
-                             if item["code"] == "INSPECTION_LIMIT")
-                assert "unknown" in limit["evidence"].lower(), limit
+            assert report["outcome"] == "blocked" and finding is not None, (version, label, report)
+            expected = "compiler rejects" if puc else "rejects bytecode"
+            assert expected in finding["evidence"].lower(), finding
         assert not marker.exists(), "static prelude inspection executed the module"
     subcases.append({"id": "R19.preludes", "status": "pass",
-                     "detail": "prefix outcomes match each loader; rejected input is blocked or uncertain without execution"})
+                     "detail": "prefix outcomes match each loader; rejected input is blocked without execution"})
 
     different_version = alternate(version)
     mismatch_tree = tmp / "mismatch"

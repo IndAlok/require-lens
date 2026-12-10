@@ -8,11 +8,10 @@ cd "$repo"
 version=$(cat VERSION)
 name=require-lens-$version
 tools/dist.sh >/dev/null
-first_hash=$(sha256sum "dist/$name.tar.gz" | awk '{print $1}')
+first_hashes=$(cat dist/SHA256SUMS)
 tools/dist.sh >/dev/null
-second_hash=$(sha256sum "dist/$name.tar.gz" | awk '{print $1}')
-[[ "$first_hash" == "$second_hash" ]] || {
-  printf 'release archive is not reproducible: %s != %s\n' "$first_hash" "$second_hash" >&2
+[[ "$first_hashes" == "$(cat dist/SHA256SUMS)" ]] || {
+  printf 'release archives are not reproducible\n' >&2
   exit 1
 }
 (
@@ -21,10 +20,22 @@ second_hash=$(sha256sum "dist/$name.tar.gz" | awk '{print $1}')
 )
 base=$(mktemp -d)
 trap 'rm -rf -- "$base"' EXIT
-work="$base/release check"
+work="$base/release check λ"
 mkdir -p "$work/unpacked" "$work/prefix with space" "$work/other cwd"
 tar -xzf "dist/$name.tar.gz" -C "$work/unpacked"
 release_dir="$work/unpacked/$name"
+# The Linux tar and portable ZIP must agree byte for byte on shared files.
+python3 - "$release_dir" "dist/$name-portable.zip" <<'PYTHON'
+from pathlib import Path
+import sys
+import zipfile
+
+root, archive = Path(sys.argv[1]), Path(sys.argv[2])
+with zipfile.ZipFile(archive) as package:
+    for name in package.namelist():
+        relative = Path(name).relative_to(root.name)
+        assert package.read(name) == (root / relative).read_bytes(), relative
+PYTHON
 make -C "$release_dir" install PREFIX="$work/prefix with space" >/dev/null
 prefix="$work/prefix with space"
 lua54="$repo/.deps/lua-5.4.8/bin/lua"
@@ -34,11 +45,24 @@ run_installed() {
     LUA_PATH='' LUA_CPATH='' require-lens --lua "$lua54" --format json math > "$work/out.json")
 }
 run_installed
+(cd "$work/other cwd" && env -i LC_ALL=C PATH="$prefix/bin:/usr/bin:/bin" \
+  require-lens --lua "$lua54" --trace-load math --format json > "$work/observed.json")
+python3 - "$work/observed.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    result = json.load(stream)
+assert result["operation"] == "trace-load" and result["outcome"] == "returned", result
+PYTHON
 grep -q '"code": "ALREADY_LOADED"' "$work/out.json"
 grep -q '"outcome": "located"' "$work/out.json"
 [[ -s "$prefix/share/require-lens/diagnostics.lua" ]]
 [[ -s "$prefix/share/require-lens/compile-probe.lua" ]]
 [[ -s "$prefix/share/require-lens/source-deps.lua" ]]
+[[ -s "$prefix/share/require-lens/observed.lua" ]]
+[[ -s "$prefix/bin/windows_job.py" ]]
+cmp "$prefix/share/require-lens/luarocks-loader.lua" \
+  "$release_dir/examples/adapters/luarocks_loader.lua"
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-observation-v1.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/examples/adapters/fennel_cache.lua" ]]
 [[ -s "$prefix/share/doc/require-lens/examples/adapters/luarocks_loader.lua" ]]
 [[ -s "$prefix/share/doc/require-lens/examples/adapters/neovim.lua" ]]
@@ -123,6 +147,16 @@ grep -q '"redacted":true' "$work/comparison-python.json"
 )
 
 printf 'keep me\n' > "$prefix/keep-me.txt"
+make -C "$release_dir" install PREFIX="$prefix" >/dev/null
+run_installed
+printf 'edited by owner\n' >> "$prefix/share/doc/require-lens/README.md"
+if make -C "$release_dir" uninstall PREFIX="$prefix" > "$work/refusal.log" 2>&1; then
+  printf 'uninstall discarded an edited file\n' >&2
+  exit 1
+fi
+grep -q 'installed file was modified' "$work/refusal.log"
+grep -q 'edited by owner' "$prefix/share/doc/require-lens/README.md"
+cp "$release_dir/README.md" "$prefix/share/doc/require-lens/README.md"
 make -C "$release_dir" uninstall PREFIX="$prefix" >/dev/null
 [[ -f "$prefix/keep-me.txt" ]]
 [[ ! -e "$prefix/bin/require-lens" ]]

@@ -1,64 +1,78 @@
-# Performance measurements
+# Performance
 
-Run the Linux benchmark suite against a trusted standalone Lua interpreter:
+Build the checkout and run the Linux suite with a trusted interpreter:
 
 ```sh
-make bench LUA="$PWD/.deps/lua-5.4.8/bin/lua"
+make build
+python3 tools/benchmark.py --lua "$PWD/.deps/lua-5.4.8/bin/lua" --output result.json
 ```
 
-Use `python3 tools/benchmark.py --help` for repetition, timeout and JSON-output
-options. The suite measures static resolution, `package.searchpath` where the
-runtime provides it, long and repeated paths, five separate module checks,
-snapshot comparison, source requires with and without cooperative tracing,
-recursive graph reports, native symbol evidence, embedded ELF dependency
-candidates, and a 16 MiB ELF fixture. When the local `v1.0.0` Git tag is
-available, it also builds that source revision and measures the same basic
-resolution case for comparison.
+## 2.0.0 on Linux x86-64
 
-Each timing sample uses a fresh process after one warm-up. Results include
-minimum, median, p95 and maximum wall time and output size. An extra untimed
-pass records the direct command process's kernel-maintained peak RSS from Linux
-`/proc`; this excludes descendants. The JSON output records the interpreter,
-host, benchmark configuration and limitations. Pass `--output result.json` to
-save the report.
+The [2.0.0 measurements](performance-v2.0.0-linux-x86_64.json) cover 15 cases
+with PUC Lua 5.4.8, seven timed samples per case and one warm-up. Selected medians:
 
-These are end-to-end measurements, not isolated function microbenchmarks.
-Wall time includes interpreter and launcher startup. RSS collection runs
-separately and does not affect the measured time. The five-module case is five CLI invocations because the CLI has no
-batch operation. The tracing case executes only generated local Lua modules.
-Filesystem caches are warmed. Results vary by host and should not be presented
-as universal performance claims. Building the `v1.0.0` comparison executes the
-tagged project's local `make build` scripts in a temporary directory. This
-suite does not measure child-process memory, macOS or Windows native
-inspection, a complete transitive native dependency graph, or large
-adversarial parser inputs.
+| Operation | Median ms |
+| --- | ---: |
+| Find one installed source module | 62.850 |
+| v1.0.0 CLI, same module | 24.497 |
+| `package.searchpath`, same module | 1.403 |
+| Search 48 templates | 263.505 |
+| Search 32 repeated misses | 114.004 |
+| Check five modules, separate CLI invocations | 228.001 |
+| Check five modules, one batch | 351.891 |
+| Resolve a recursive source graph | 312.608 |
+| Inspect a native dependency graph | 196.017 |
 
-## Captured Linux run
+For a basic lookup, 2.0.0 remained slower than v1.0.0. It also checks the
+selected source with the target compiler. `package.searchpath` only searches
+the Lua path. A batch starts a fresh diagnosis for each name; it did not reduce
+latency for this fixture.
 
-The checked-in [JSON report](performance-baseline-lua-5.4.8-linux-x86_64.json)
-was captured on 2026-12-10 from commit `71fa954` on Linux x86-64 with PUC Lua
-5.4.8. It used seven timed samples per case, one warm-up, and a separate RSS
-pass. The table shows observed medians and nearest-rank p95 values:
+A separate run compared 2.0.0 with development revision `d1e20bc` in 31
+alternating pairs. Both selected the same source file. Median wall time fell
+from 61.509 to 52.178 ms; the median difference within pairs was 9.830 ms.
+GNU tool invocations fell from 28 to 21: 13 `timeout`, 6 `stat`, 2 `head` and no
+`readelf`, versus 16, 7, 3 and 2. These counts come from separate instrumented
+runs, not from the timed samples. The lookup skips the ELF tool probe, reads
+source in the bounded compiler helper and checks both interpreter identities in
+one `stat` call. File classification results are not cached.
 
-| Case | Median ms | p95 ms | Peak RSS KiB |
-| --- | ---: | ---: | ---: |
-| Basic static resolution | 64.341 | 64.988 | 3,172 |
-| `package.searchpath` | 1.712 | 3.892 | 376 |
-| 48-template search path | 314.531 | 419.471 | 3,324 |
-| 32 repeated missing candidates | 215.441 | 318.109 | 3,040 |
-| Five separate module checks | 578.126 | 928.380 | 3,216 |
-| Snapshot comparison | 114.399 | 167.154 | 15,108 |
-| 24 source requires, plain | 3.920 | 4.186 | 376 |
-| 24 source requires, traced | 8.649 | 16.182 | 424 |
-| Recursive dependency report | 417.442 | 466.251 | 3,336 |
-| Native symbol inspection | 64.463 | 115.181 | 3,172 |
-| Embedded dependency candidates | 64.163 | 115.200 | 3,260 |
-| 16 MiB native file | 64.249 | 114.309 | 3,216 |
-| v1.0.0 basic resolution | 32.636 | 65.605 | 2,592 |
+To compare with another checked-out and built launcher:
 
-On this run, basic CLI diagnosis took about twice as long as the tagged
-v1.0.0 CLI and much longer than `package.searchpath`; Require Lens also
-produced a larger report and additional source and native evidence. The result
-does not show a speedup. Long-path and graph cases are the most expensive
-measured operations, and this baseline provides data for later profiling and
-targeted optimization.
+```sh
+python3 tools/benchmark.py --lua "$PWD/.deps/lua-5.4.8/bin/lua" \
+  --compare-cli /path/to/older/checkout/bin/require-lens --repetitions 31 --output paired.json
+```
+
+## Reading the results
+
+Each sample starts fresh processes on a warm filesystem. Wall time includes
+process startup. The suite measures v1.0.0 only when its tag is available
+locally and its CLI supports the interpreter.
+
+An untimed pass samples Linux `/proc` roughly every 2 ms. Direct-process RSS
+is the largest observed `VmHWM`. Tree RSS sums sampled resident sizes, so it
+can count shared pages twice and miss short-lived children. Tool counts cover
+the four named utilities, not every process. A single memory sample does not
+establish a memory improvement.
+
+Earlier [suite](performance-linux-x86_64.json) and
+[paired](performance-paired-lua-5.4.8-linux-x86_64.json) results describe
+development payloads, not 2.0.0. The [original baseline](performance-baseline-lua-5.4.8-linux-x86_64.json)
+used a polling wait; do not compare its short timings numerically with the
+exit-notification timer.
+
+## Portable launcher
+
+```sh
+python3 tools/portable-ci.py 5.5.1 "$PWD/.deps/lua-5.5.1/bin/lua" \
+  --performance-output portable-benchmark.json
+```
+
+This smoke-tests the extracted ZIP, then measures seven fresh portable
+diagnoses and seven `package.searchpath` lookups. A [development run on Linux x86-64](performance-portable-linux-x86_64.json)
+with Lua 5.5.1 recorded medians of 106.074 and 2.426 ms. It used the Python
+launcher, not the Linux shell backend in the table above. The six configured
+Lua 5.5.1 CI runners collect the same JSON. No 2.0.0 hosted timings are
+reported here.

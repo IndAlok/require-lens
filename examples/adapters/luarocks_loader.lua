@@ -1,7 +1,7 @@
 -- Inspect an already-loaded LuaRocks loader in a trusted Lua process.
 -- Registration and identification do not load LuaRocks or invoke its loader.
 
-local rawget_value = rawget
+local rawget_value, same_value = rawget, rawequal
 local rawset_value = rawset
 local type_value = type
 local protected_call = pcall
@@ -136,16 +136,26 @@ local function trace_require(diagnostics, module, options)
   if type_value(searchers) ~= "table" then
     return nil, "package searcher table is unavailable"
   end
-  if captured_searchers ~= searchers then
+  if not same_value(captured_searchers, searchers) then
     return nil, "LuaRocks uses a different searcher table; tracing cannot preserve its identity check"
   end
+  local owns_loader = false
+  for slot = 1, 64 do
+    local ok, key, value = protected_call(debug_getupvalue, delegate, slot)
+    if not ok or key == nil then break end
+    if same_value(value, loader) then owns_loader = true; break end
+  end
+  if not owns_loader then return nil, "LuaRocks delegation uses a different loader record" end
   local index
   for current = 1, 4096 do
     local searcher = rawget_value(searchers, current)
-    if searcher == nil or type_value(searcher) ~= "function" then break end
-    if searcher == original then
+    if searcher == nil then break end
+    if same_value(searcher, original) then
+      if index ~= nil then return nil, "LuaRocks searcher occurs more than once" end
       index = current
-      break
+    end
+    if current == 4096 and rawget_value(searchers, current + 1) ~= nil then
+      return nil, "LuaRocks searcher sequence exceeds the identity inspection limit"
     end
   end
   if index == nil then

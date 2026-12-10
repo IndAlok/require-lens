@@ -2,7 +2,6 @@
 -- This module is pure: all file inspection is performed by an injected
 -- platform adapter, and it never calls a loader, searcher or package.loadlib.
 
-local util = require("util")
 local runtime = require("runtime")
 
 local M = {}
@@ -75,41 +74,23 @@ end
 
 -- Lua 5.1-5.3 skip runs of path separators. Lua 5.4/5.5 keep empty templates;
 -- an empty path is one empty template in those versions.
-function M.split_templates(version, path, sep)
-  local templates = {}
+function M.split_templates(version, path, sep, budget)
   local profile = type(version) == "table" and version or runtime.for_version(version)
-  if profile == nil or not profile.preserve_empty_path_templates then
-    if path == "" then
-      return templates
-    end
-    local i = 1
-    local n = #path
-    while i <= n do
-      while i <= n and path:byte(i) == sep:byte(1) do
-        i = i + 1
-      end
-      if i > n then
-        break
-      end
-      local start = i
-      while i <= n and path:byte(i) ~= sep:byte(1) do
-        i = i + 1
-      end
-      templates[#templates + 1] = path:sub(start, i - 1)
-    end
-    return templates
-  end
-  local i = 1
+  local keep_empty = profile and profile.preserve_empty_path_templates
+  local templates, skipped = {}, 0
+  local start = 1
   while true do
-    local found = path:find(sep, i, true)
-    if found == nil then
-      templates[#templates + 1] = path:sub(i)
-      break
+    local stop = path:find(sep, start, true)
+    if keep_empty or (stop or #path + 1) > start then
+      if not budget or #templates < budget then
+        templates[#templates + 1] = path:sub(start, stop and stop - 1 or #path)
+      else
+        skipped = skipped + 1
+      end
     end
-    templates[#templates + 1] = path:sub(i, found - 1)
-    i = found + #sep
+    if not stop then return templates, skipped end
+    start = stop + #sep
   end
-  return templates
 end
 
 local function literal_pattern(s)
@@ -136,8 +117,22 @@ function M.entry_points(name, igmark, profile)
   return runtime.entry_points(name, igmark, profile)
 end
 
-local function stage_template_count(templates)
-  return #templates
+local function candidate_path(template, mark, name, budget)
+  local size, found = #template + 0.0, false
+  if mark ~= "" then
+    local from = 1
+    while true do
+      local first, last = template:find(mark, from, true)
+      if not first then break end
+      found = true
+      size = size + (#name - #mark)
+      from = last + 1
+    end
+  end
+  if size > budget then
+    return string.format("<path omitted: %.0f bytes>", size), found, size
+  end
+  return found and M.substitute(template, mark, name) or template, found
 end
 
 -- Build the lazy candidate iterator. It yields one record per attempted
@@ -151,7 +146,7 @@ function M.candidate_iter(ctx)
     stages[#stages + 1] = { id = "croot", path = ctx.cpath, name = ctx.root_name }
   end
   local limits = {}
-  local state = { stage_index = 1, index = 0, templates = nil, truncated = false }
+  local state = { stage_index = 1, index = 0, templates = nil }
   local budget = ctx.template_budget or 256
 
   local function advance_stage()
@@ -159,17 +154,17 @@ function M.candidate_iter(ctx)
     if stage == nil then
       return false
     end
-    state.templates = M.split_templates(ctx.profile or ctx.version, stage.path, ctx.config.sep)
+    local skipped
+    state.templates, skipped = M.split_templates(
+      ctx.profile or ctx.version, stage.path, ctx.config.sep, budget)
     state.index = 0
-    state.truncated = false
-    if stage_template_count(state.templates) > budget then
+    if skipped > 0 then
       limits[#limits + 1] = {
         stage = stage.id,
         stage_index = state.stage_index,
-        skipped = #state.templates - budget,
+        skipped = skipped,
         budget = budget,
       }
-      state.truncated = true
     end
     return true
   end
@@ -181,11 +176,7 @@ function M.candidate_iter(ctx)
           return nil
         end
       end
-      local limit = budget
-      if #state.templates < limit then
-        limit = #state.templates
-      end
-      if state.index >= limit then
+      if state.index >= #state.templates then
         if state.stage_index >= #stages then
           return nil
         end
@@ -195,7 +186,8 @@ function M.candidate_iter(ctx)
         state.index = state.index + 1
         local stage = stages[state.stage_index]
         local template = state.templates[state.index]
-        local path = M.substitute(template, ctx.config.mark, stage.name)
+        local path, mark_present, omitted_bytes = candidate_path(
+          template, ctx.config.mark, stage.name, ctx.path_budget or 4096)
         return {
           stage = stage.id,
           stage_index = state.stage_index,
@@ -203,7 +195,8 @@ function M.candidate_iter(ctx)
           template = template,
           path = path,
           name_used = stage.name,
-          mark_present = ctx.config.mark ~= "" and template:find(ctx.config.mark, 1, true) ~= nil,
+          mark_present = mark_present,
+          omitted_bytes = omitted_bytes,
         }
       end
     end
@@ -249,23 +242,29 @@ function M.resolve(ctx, adapter)
     no_match = false,
     first_uninspectable = nil,
   }
+  local profile = ctx.profile or runtime.for_version(ctx.version)
   resolution.entry_point, resolution.fallback_entry_point =
-    M.entry_points(ctx.name, ctx.config.igmark, ctx.profile)
+    M.entry_points(ctx.name, ctx.config.igmark, profile)
+  resolution.bytecode_entry_point = runtime.bytecode_entry_point(ctx.name, ctx.config.igmark, profile)
 
   local loaded_value = rawget(ctx.loaded, ctx.name)
-  if loaded_value ~= nil and loaded_value ~= false then
+  if loaded_value then
     resolution.selected_kind = "loaded"
     resolution.selected = { stage = "loaded" }
-  elseif loaded_value == false then
+  elseif type(loaded_value) == "boolean" then
     resolution.loaded_false = true
   end
 
   if resolution.selected_kind == nil then
     local preload_value = rawget(ctx.preload, ctx.name)
-    if type(preload_value) == "function" then
+    if type(preload_value) == "nil" and resolution.bytecode_entry_point then
+      resolution.limits[#resolution.limits + 1] = "LuaJIT may find embedded bytecode before searching files; "
+        .. "the process-global symbol scope was not inspected."
+    end
+    if type(preload_value) == "function" and ctx.searchers_ok ~= false then
       resolution.selected_kind = "preload"
       resolution.selected = { stage = "preload" }
-    elseif preload_value ~= nil then
+    elseif type(preload_value) ~= "nil" and type(preload_value) ~= "function" then
       resolution.preload_non_function = true
     end
   end
@@ -274,7 +273,7 @@ function M.resolve(ctx, adapter)
   local winner = nil
   local root_candidates = {}
   local root_searcher_done = false
-  local uninspectable_seen = false
+  local uninspectable_seen = ctx.searchers_ok == false
   local first_uninspectable = nil
   local fatal = nil
 
@@ -294,11 +293,12 @@ function M.resolve(ctx, adapter)
     if candidate.path == "" then
       state = "missing"
       class = { kind = "missing", blocks = false }
-    elseif #candidate.path > (ctx.path_budget or 4096) then
+    elseif candidate.omitted_bytes then
       state = "uninspected"
       class = {
         kind = "uninspected", blocks = true, size = nil,
-        limit = "Candidate path is " .. #candidate.path .. " bytes, over the "
+        limit = "Candidate path is " .. string.format("%.0f", candidate.omitted_bytes)
+          .. " bytes, over the "
           .. (ctx.path_budget or 4096) .. " byte inspection budget.",
       }
     else
@@ -320,7 +320,7 @@ function M.resolve(ctx, adapter)
           -- lacks the requested entry point, the searcher returns a miss; it
           -- does not try a later root-library template.
           if root_searcher_done then
-            state = "shadowed"
+            state = ctx.searchers_ok == false and "possible" or "shadowed"
           else
             state = uninspectable_seen and "possible" or "entrypoint_unconfirmed"
             root_candidates[#root_candidates + 1] = candidate
@@ -346,7 +346,8 @@ function M.resolve(ctx, adapter)
         end
       else
         state = candidate_state_from_class(class)
-        if resolution.selected_kind == nil and class.blocks and winner == nil then
+        if resolution.selected_kind == nil and class.blocks and winner == nil
+          and not root_searcher_done then
           if not uninspectable_seen then
             first_uninspectable = { candidate = candidate, class = class }
           end
@@ -355,14 +356,16 @@ function M.resolve(ctx, adapter)
       end
     end
 
-    if class.blocks and winner == nil and resolution.selected_kind == nil then
+    if class.blocks and winner == nil and resolution.selected_kind == nil
+      and not root_searcher_done then
       uninspectable_seen = true
       first_uninspectable = first_uninspectable or { candidate = candidate, class = class }
     end
 
     if class.limit ~= nil then
       resolution.limits[#resolution.limits + 1] = class.limit
-      if class.blocks and winner == nil and resolution.selected_kind == nil then
+      if class.blocks and winner == nil and resolution.selected_kind == nil
+      and not root_searcher_done then
         resolution.relevant_limits[#resolution.relevant_limits + 1] = class.limit
       elseif class.blocks and resolution.selected_kind == "provisional" then
         resolution.relevant_limits[#resolution.relevant_limits + 1] = class.limit
@@ -397,6 +400,7 @@ function M.resolve(ctx, adapter)
         relevant = true
       end
     end
+    if cutoff.stage == "croot" and root_searcher_done then relevant = false end
     if relevant then
       resolution.relevant_limits[#resolution.relevant_limits + 1] = text
     end
@@ -427,7 +431,7 @@ function M.resolve(ctx, adapter)
   if resolution.selected_kind == nil then
     if uninspectable_seen then
       resolution.first_uninspectable = first_uninspectable
-    elseif #resolution.root_candidates == 0 then
+    elseif #resolution.root_candidates == 0 and #resolution.relevant_limits == 0 then
       resolution.no_match = true
     end
   end

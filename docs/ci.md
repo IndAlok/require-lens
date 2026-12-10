@@ -40,5 +40,6 @@ The workflow runs five required checks before building release artifacts:
 
 The non-Linux and ARM64 jobs are smoke coverage, not the full acceptance suite.
 See [platform support](platform-support.md) for the exact matrix and its limits.
-The release job checks deterministic packaging and a clean install. A matching
-`v*` tag is published only after all required jobs pass.
+The release job checks deterministic archives and a clean install. Publishing
+requires a matching annotated version tag, a commit signature verified by GitHub,
+and success in every required job. Tag notes become the GitHub release notes.

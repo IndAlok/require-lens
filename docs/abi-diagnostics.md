@@ -49,6 +49,20 @@ Default static inspection reads symbol metadata only. It does not load the
 module or its dependencies. Linux symbol inspection uses bounded GNU `readelf`
 output; other backends expose their own reported capabilities.
 
+## Embedded LuaJIT modules
+
+LuaJIT can load a module whose shared library exports `luaJIT_BC_name` data
+instead of a `luaopen_name` function. The ELF inspector reports a matching
+public data symbol without reading or executing its payload. This applies to
+direct C candidates and the first readable root library for a dotted name.
+
+LuaJIT's preload searcher also looks in the process-global symbol scope when
+the public registration is nil. A static report cannot rule this out from the
+module search paths. Use a cooperative probe in the initialized application
+to distinguish its preload searcher from a filesystem searcher. See
+[LuaJIT's bytecode options](https://luajit.org/running.html) and the
+[pinned package loader](https://github.com/LuaJIT/LuaJIT/blob/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src/lib_package.c).
+
 ## Evidence and references
 
 The rules are checked against actual headers and static libraries for PUC Lua

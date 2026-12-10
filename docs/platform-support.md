@@ -6,22 +6,39 @@ currently covered on macOS, Windows or ARM64. Linux also has a shell launcher
 with deeper ELF inspection.
 
 The Linux shell launcher requires `/bin/sh`, GNU `stat` and GNU `timeout`.
-GNU `head` enables bounded Lua source compilation, bytecode checks and native
-header checks; GNU `readelf` adds native symbol checks. Both are optional.
-Without `head`, module selection is still reported, but source and bytecode
-checks are uncertain when relevant. Without `readelf`, native symbol evidence
+GNU `head` reads a bounded prefix to distinguish source from bytecode and
+inspect native headers. Once source is identified, the compiler helper reads
+it directly. GNU `readelf` adds native symbol checks. Both tools are optional.
+Without `head`, file selection still works, but the launcher cannot classify
+the prefix and skips syntax and bytecode checks. Without `readelf`, native symbol evidence
 is unavailable. The portable launcher uses a bounded Python regular-file read
 for source checks and does not require GNU tools.
 
-| Environment | Entry point | Verified capability |
+| Environment | Entry point | Capability and evidence |
 | --- | --- | --- |
-| Linux x86-64 | Shell or portable Python | The shell launcher checks ELF identity, entry points, Lua C API imports, and direct `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH` and `DT_FLAGS_1` declarations with GNU `readelf`. It does not resolve the dependency graph. |
-| Linux ARM64 | Portable Python | Identifies ELF files; export and import checks are unavailable. |
+| Linux x86-64 | Shell or portable Python | Both launchers check ELF identity. GNU `readelf` adds entry points, C API imports and the opt-in [native candidate graph](native-dependencies.md); locally tested on x86-64. |
+| Linux ARM64 | Portable Python | Uses the same ELF parser with `/usr/bin/readelf` when available. ARM64 ELF identity and declarations were checked offline; this is not a host loader test. |
 | Nix on Linux x86-64 and ARM64 | Pinned Nix package with shell launcher | Uses pinned GNU inspection tools through `REQUIRE_LENS_TOOL_PATH`; pass the intended Lua interpreter explicitly. CI checks install, a source dependency graph, non-execution, and LuaRocks 3.12.2 two-tree tracing with Lua 5.4 on both architectures; it does not certify native inspection parity on ARM64. |
 | Neovim 0.12.6 and 0.13.0 on Linux x86-64 | Cooperative in-process adapter | Clean headless integration checks runtimepath candidates, package state, `module.lua` versus `init.lua` order, default/cached loader traces, and explicit non-execution during inspection. Other Neovim versions and operating systems are unverified. |
 | OpenResty 1.31.9.1 on Linux x86-64 | Cooperative `ngx_lua` worker adapter | Builds the signed, checksum-pinned upstream source and checks snapshots, shadowing, non-execution, actual searcher/load traces, and worker behavior with `lua_code_cache` on and off. Other releases, platforms, and production configurations are unverified. |
-| macOS x64 and ARM64 | Portable Python | Checks Mach-O architecture and file type; inspects symbols with `/usr/bin/nm`. |
-| Windows x64 and ARM64 | Portable Python | Checks PE architecture and DLL type; inspects symbols when LLVM is installed. |
+| macOS x64 and ARM64 | Portable Python | Checks architecture and file type, inspects symbols with `/usr/bin/nm`, and follows declared install-name and rpath candidates. Real x64/ARM64 slices were also inspected offline; that is not a live dyld run. |
+| Windows x64 and ARM64 | Portable Python | Checks architecture and DLL type, inspects symbols with system LLVM, and checks import and delay-import candidates. Real x64/ARM64 DLLs were inspected offline; that is not a Windows loader run. |
+
+## Supervised CLI modes
+
+The extracted Python launcher requires Python 3.9 or later. The child always
+runs with the user's permissions; these controls are not an OS sandbox.
+
+| Host | Child supervision | Memory limit |
+| --- | --- | --- |
+| Linux | POSIX process group | Address-space limit per process, not an aggregate limit across descendants. |
+| macOS | POSIX process group | No enforced memory cap. An explicit `--memory-mib` request is rejected. |
+| Windows 10 or later | The target must join a kill-on-close Job Object before its first instruction; startup fails if enrollment is unavailable. | Committed-memory limit per process and across the job. |
+
+Where supported, the default is 512 MiB; `--memory-mib` accepts 64–2048.
+[Observed modes](observed-modes.md) documents deadlines, output limits and
+cancellation. Portable CI tests the supervisor on the actual host; see the
+run for the revision in use, not just the matrix definition.
 
 ## CI coverage
 
@@ -40,8 +57,8 @@ bytecode-header and compile-only source differential checks for all seven
 pinned local runtimes. Other
 operating systems and architectures receive portable-launcher smoke coverage;
 those jobs do not establish full native-loader parity. Windows native symbol inspection depends
-on the runner's LLVM tools, while Linux ARM64 portable inspection reports ELF
-symbol availability as unknown. GitHub-hosted job results are authoritative;
+on the runner's LLVM tools; portable Linux symbol inspection requires GNU
+`readelf` at its system path. GitHub-hosted job results are authoritative;
 the matrix above describes configured coverage, not proof that an unrun job
 passed. The Nix jobs verify the package, one static store-path fixture and the
 controlled LuaRocks integration, not the full acceptance suite or NixOS system

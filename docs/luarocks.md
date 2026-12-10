@@ -5,6 +5,29 @@ loading to the runtime's other searchers. `package.path` alone does not
 describe that behavior. Require Lens includes an explicitly registered adapter
 for an already-loaded `luarocks.loader`.
 
+## Install the cooperative API
+
+From a source checkout, use the LuaRocks installation for your application's
+Lua version. This installs the API and four optional adapters, not the CLI:
+
+```sh
+luarocks make require-lens-2.0.0-1.rockspec
+```
+
+```lua
+local rl = require("require_lens")
+local rocks = require("require_lens.adapters.luarocks_loader")
+assert(rl.register_adapter(rocks))
+```
+
+The rockspec targets the v2.0.0 source tag. No LuaRocks registry entry is
+needed to install it from a checkout. Build binary
+rocks from a clean checkout: LuaRocks copies the designated `rock-doc/`
+directory (the project license), not the README or local notes at the root.
+Omit the
+adapter if you only need a snapshot. To remove the package, run
+`luarocks remove require-lens 2.0.0-1` with the same interpreter and tree.
+
 ## Inspect a running application
 
 Load the diagnostic library and example adapter from trusted paths after the
@@ -40,9 +63,16 @@ parsing them as a passive static operation.
 
 LuaRocks 3.12.2 compares its `luarocks_loader` function with entries in the
 shared searcher table when delegating. A generic trace wrapper changes that
-function identity and can make LuaRocks call itself recursively. The example
-adapter provides `trace_require` to preserve the identity check while the
-Require Lens load trace is active:
+function identity and can make LuaRocks call itself recursively. The supervised CLI uses the packaged guard when it observes an already-loaded
+`luarocks.loader` in the public loaded table or runtime registry. A loader
+deliberately hidden from both is not identified. The CLI never loads LuaRocks
+for you:
+
+    require-lens --lua /usr/bin/lua --trace-load --startup ./bootstrap.lua my.module
+
+A changed loader record, unsupported delegation layout or unverifiable
+searcher identity produces a tool error rather than a generic wrapped trace.
+For an existing application, use the adapter’s `trace_require` helper:
 
 ```lua
 local ok, values, trace = rocks.trace_require(rl, "my.module", {

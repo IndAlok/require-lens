@@ -3,7 +3,7 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
-VERSION := $(shell cat VERSION 2>/dev/null || echo 1.0.0)
+VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
 PREFIX ?= /usr/local
 JOBS   ?= 2
 export JOBS
@@ -41,10 +41,10 @@ help:
 	  '  make demo                 show a native module ABI mismatch' \
 	  '  make demo-fennel          run the Fennel searcher/cache demonstration' \
 	  '  make demo-native-dependencies show embedded native provider diagnostics' \
-	  '  make dist                 versioned tarball and SHA256SUMS' \
+	  '  make dist                 Linux tarball, portable ZIP and SHA256SUMS' \
 	  '  make install PREFIX=...   install under a caller-owned prefix' \
 	  '  make uninstall PREFIX=... remove only files owned by the installation' \
-	  '  make verify-release       unpack, install and smoke test from the tarball'
+	  '  make verify-release       verify both archives and cold install'
 
 $(CACHE)/.downloads.stamp: tools/fetch.sh Makefile
 	@tools/fetch.sh lua-5.3.6.tar.gz https://www.lua.org/ftp/lua-5.3.6.tar.gz $(LUA_5_3_6_SHA) $(CACHE) >/dev/null

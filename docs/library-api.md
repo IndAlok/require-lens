@@ -26,21 +26,26 @@ local probe = rl.probe_searchers("app.module", { include_messages = true })
 | `compare_snapshots(left, right, options)` | Compares two snapshots from this API and reports changed fields with bounded JSON Pointer paths. Changed strings are omitted unless `include_values = true`. |
 | `redact_snapshot(snapshot, { path_prefixes = {...} })` | Returns a redacted copy of a schema v2 snapshot. It does not mutate the source. |
 | `describe_searchers(options)` | Returns the searcher field, contiguous reachable slots, optional Lua/C function kind and source/line metadata, the first terminating hole, unreachable numeric entries when found, and truncation status. |
+| `inspect(name, options)` | Reads the named raw entries in public `package.loaded` and `package.preload`. Returns presence, type and truthiness, never the value. |
 | `probe_searchers(name, options)` | Invokes searchers in order until one returns a loader, errors, or the search limit is reached. It does not invoke the returned loader. |
 | `enable_searcher_trace(options)` | Wraps public searcher slots and records searcher calls and results. |
 | `enable_load_trace(options)` | Also wraps returned loaders, recording their invocation and outcome. Use this when observing actual `require` calls. |
 | `events()` / `trace_status()` | Returns the current trace state. Event tables are copied. |
-| `disable_trace()` | Stops recording and restores wrappers that are still in their original slots. It reports slots or package tables that changed. |
+| `disable_trace()` | Unwraps recorded slots without undoing replacements or reordering. Reports changes, including replacement of the whole package or searcher table. |
 | `register_adapter(adapter)` / `unregister_adapter(id)` | Explicitly registers or removes an adapter in this process. Registration copies bounded metadata and stores callback references; it does not run callbacks. |
 | `adapters()` | Returns registered adapter metadata and available operation names without running callbacks. |
 | `run_adapter(id, operation, input, options)` | Runs one registered callback only when `options.allow_execution = true`; returns bounded, JSON-compatible output or an explicit error outcome. |
 
 Options are bounded: snapshots default to 4,096 raw table entries; probes
 inspect up to 256 searchers; traces record up to 4,096 events and observe
-nesting to a depth of 64. Each limit can be adjusted within a hard maximum.
+nesting to a depth of 64 per coroutine. The trace also limits estimated event storage
+to 4 MiB by default (`event_byte_limit`, maximum 16 MiB; not a process memory limit). Each limit can be adjusted within a hard maximum.
 Package `path` and `cpath` strings are capped at 65,536 bytes; module names
 are capped at 4,096 bytes each and 1 MiB per loaded/preload table. Oversized
-names are omitted and mark the snapshot as truncated. Event strings are capped
+names are omitted and mark the snapshot as truncated. The fixed v1/v2 headers
+do not enumerate LuaJIT `cdata`: such list entries are omitted, not mislabeled.
+The affected list is marked truncated; `inspect(name)` still reports the exact
+live type and truthiness. Event strings are capped
 at 4,096 bytes. Error and miss text is omitted unless `include_messages = true`;
 custom messages can contain private data.
 
@@ -170,17 +175,40 @@ after that hole are unreachable to stock `require`; the API reports the
 contiguous prefix and checks for such later numeric entries within its scan
 budget.
 
+For one name, `inspect("app.module", { include_registry = true })` also calls
+the application's `debug.getregistry`, if available. It reads only `_LOADED`
+and `_PRELOAD`, compares table identity, and exposes no other registry entries.
+Stock `require` uses the registry cache even if the public alias was reassigned.
+PUC Lua 5.2–5.5 also reads preload registrations from the registry; Lua 5.1
+and the pinned LuaJIT read them from the preload searcher's package environment.
+Raw observations skip metatables and do not predict custom `require` behavior.
+See the [module inspection schema](schemas/require-lens-module-inspection-v1.schema.json).
+
+`probe_searchers` checks the public cache, then reads each slot immediately
+before calling it. A searcher can append or remove the next slot. Callable
+objects are valid searchers; a selected loader must be a function. The prefix
+length and hole metadata describe the table **at entry**; `stopped_at` is
+the actual terminating slot or the first slot beyond the call budget. A
+numeric return can contribute a miss message in stock Lua, but only strings
+are copied into the probe's optional message text.
+
 `probe_searchers` and both trace modes run in the application process. A
 custom searcher or loader can execute arbitrary code, access files, load native
 libraries or start subprocesses. The API does not provide a timeout, sandbox or
-process boundary. Do not probe untrusted searchers. The standalone CLI remains
-a separate static operation and does not invoke this API.
+process boundary. Do not probe untrusted searchers. The default static CLI operation does not invoke application searchers.
 
 Tracing temporarily replaces function-valued slots in the public
 `package.loaders` or `package.searchers` table. It does not see operations that
 bypass those slots, and a later table replacement can stop observation.
-`disable_trace` restores only wrappers that remain in place; it does not undo
-application changes. Process termination, crashes, nonlocal exits, or code
+Each start/result event records argument or result counts and the first 16
+types, including nil positions. It does not retain payloads. Set
+`include_debug_metadata = true` for callback source, kind and definition line.
+Retained wrappers used in a different slot still identify the slot where they
+were installed. Callable objects are not replaced; their presence marks the
+trace incomplete. Newly installed slots and operations that hit the cache can
+run without any searcher event. Absence of an event does not prove a cache hit.
+`disable_trace` unwraps wrappers found within the initially wrapped slots,
+preserving an application's new order or replacements. Process termination, crashes, nonlocal exits, or code
 that deliberately retains or reinstalls wrappers can prevent restoration.
 Instrumentation also uses protected calls and can affect yield behavior and
 error stack details. Trace durations use process CPU time and do not estimate

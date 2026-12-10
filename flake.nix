@@ -143,7 +143,8 @@
               assert report["redacted"] is True
               PYTHON
               test ! -e "$TMPDIR/init-ran"
-              python3 "$src/tests/luarocks/test_luarocks.py" \
+              REQUIRE_LENS_TEST_LAUNCHER="$out/bin/require-lens" \
+                python3 "$src/tests/luarocks/test_luarocks.py" \
                 --lua ${lua}/bin/lua \
                 --luarocks ${luarocks}/bin/luarocks \
                 --luarocks-share ${luarocks}/share/lua/5.4 \

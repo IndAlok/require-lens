@@ -3,6 +3,7 @@
 
 local globals = type(_G) == "table" and _G or {}
 local rawget_value = rawget
+local rawequal_value = rawequal
 local rawset_value = rawset
 local next_value = next
 local type_value = type
@@ -10,6 +11,8 @@ local sort = table.sort
 local table_concat = table.concat
 local ipairs_values = ipairs
 local unpack_values = table.unpack or unpack
+local coroutine_running = type(coroutine) == "table" and rawget(coroutine, "running")
+local math_min = math.min
 local math_floor = math.floor
 local math_max = math.max
 local math_huge = math.huge
@@ -22,6 +25,8 @@ local string_byte = string.byte
 local debug_table = rawget_value(globals, "debug")
 local debug_getinfo = type_value(debug_table) == "table"
   and rawget_value(debug_table, "getinfo") or nil
+local debug_getregistry = type_value(debug_table) == "table"
+  and rawget_value(debug_table, "getregistry") or nil
 local pack_select = select
 local protected_call = pcall
 local raise = error
@@ -65,6 +70,14 @@ local ADAPTER_CALLBACKS = {
 local registered_adapters = {}
 local adapter_count = 0
 
+local function bytewise_less(a, b)
+  for i = 1, math_min(#a, #b) do
+    local left, right = string_byte(a, i), string_byte(b, i)
+    if left ~= right then return left < right end
+  end
+  return #a < #b
+end
+
 local function json_array(value)
   local result = value
   if result == nil then result = {} end
@@ -78,9 +91,9 @@ M.array = json_array
 local valid_utf8
 
 local function json_copy(value, state, depth)
-  if value == JSON_NULL then return JSON_NULL end
+  if rawequal_value(value, JSON_NULL) then return JSON_NULL end
   local value_type = type_value(value)
-  if value == nil or value_type == "boolean" then return value end
+  if value_type == "nil" or value_type == "boolean" then return value end
   if value_type == "string" then
     if #value > state.string_limit then return nil, "string limit exceeded" end
     if not valid_utf8(value) then return nil, "string is not valid UTF-8" end
@@ -104,7 +117,7 @@ local function json_copy(value, state, depth)
   local result = array_hint and json_array() or {}
   local key_kind, numeric_count, max_numeric = nil, 0, 0
   local key, child = next_value(value)
-  while key ~= nil do
+  while not rawequal_value(key, nil) do
     local key_type = type_value(key)
     if key_type ~= "string" and not (key_type == "number" and key >= 1
       and key <= state.index_limit and key == math_floor(key) and key ~= math_huge) then
@@ -201,7 +214,7 @@ local function adapter_listing()
       limitations = limitations,
     }
   end
-  sort(result, function(a, b) return a.id < b.id end)
+  sort(result, function(a, b) return bytewise_less(a.id, b.id) end)
   return result
 end
 
@@ -277,12 +290,25 @@ valid_utf8 = function(value)
   return true
 end
 
-local function utf8_prefix(value, limit)
-  local prefix = string_sub(value, 1, limit)
-  while #prefix > 0 and not valid_utf8(prefix) do
-    prefix = string_sub(prefix, 1, -2)
+local function observed_string(value, limit)
+  if #value <= limit then
+    if valid_utf8(value) then return value, false, false end
+    return nil, true, false
   end
-  return prefix, #prefix < #value
+  local stop = limit
+  if continuation(string_byte(value, stop + 1)) then
+    local lead = stop
+    while lead > 1 and lead > stop - 3 and continuation(string_byte(value, lead)) do lead = lead - 1 end
+    local first = string_byte(value, lead)
+    local width = first >= 240 and 4 or first >= 224 and 3 or first >= 194 and 2 or 1
+    if lead + width - 1 > stop then
+      if not valid_utf8(string_sub(value, lead, lead + width - 1)) then return nil, true, true end
+      stop = lead - 1
+    end
+  end
+  local prefix = string_sub(value, 1, stop)
+  if not valid_utf8(prefix) then return nil, true, true end
+  return prefix, false, true
 end
 
 local function utf8_codepoint(value)
@@ -339,9 +365,9 @@ local function quote_json(value, out, state)
 end
 
 local function encode_json_value(value, out, state, depth)
-  if value == JSON_NULL then
+  if rawequal_value(value, JSON_NULL) then
     if not append_json(out, state, "null") then return false, "JSON output limit exceeded" end
-  elseif value == nil then
+  elseif type_value(value) == "nil" then
     return false, "nil is not a JSON value"
   elseif type_value(value) == "boolean" then
     if not append_json(out, state, value and "true" or "false") then
@@ -366,7 +392,7 @@ local function encode_json_value(value, out, state, depth)
     local keys, kind, numeric_count, maximum = {}, nil, 0, 0
     local array_hint = JSON_ARRAYS[value] == true
     local key = next_value(value)
-    while key ~= nil do
+    while not rawequal_value(key, nil) do
       state.entries = state.entries + 1
       if state.entries > state.entry_limit then return false, "entry limit exceeded" end
       local key_type = type_value(key)
@@ -404,7 +430,7 @@ local function encode_json_value(value, out, state, depth)
       end
       if not append_json(out, state, "]") then return false, "JSON output limit exceeded" end
     else
-      sort(keys)
+      sort(keys, bytewise_less)
       for index, name in ipairs_values(keys) do
         if index > 1 and not append_json(out, state, ",") then
           return false, "JSON output limit exceeded"
@@ -424,7 +450,7 @@ local function encode_json_value(value, out, state, depth)
 end
 
 function M.encode_json(value, options)
-  if value == nil then return nil, "nil is not a JSON value" end
+  if type_value(value) == "nil" then return nil, "nil is not a JSON value" end
   local limits = json_limits(options)
   local copied, err = json_copy(value, {
     seen = {}, nodes = 0, node_limit = limits.node_limit,
@@ -654,35 +680,26 @@ end
 
 local function bounded_string(value, limit)
   if type_value(value) ~= "string" then return nil, false end
-  if #value > limit then return string_sub(value, 1, limit), true end
+  if #value > limit then
+    local prefix = observed_string(value, limit)
+    return prefix or string_sub(value, 1, limit), true
+  end
   return value, false
 end
 
-local function package_field(package_table)
-  local jit_table = rawget_value(globals, "jit")
-  local jit_version = type_value(jit_table) == "table"
-    and rawget_value(jit_table, "version") or nil
-  if type_value(jit_version) == "string"
-    and string_sub(jit_version, 1, 7) == "LuaJIT " then
-    return "loaders"
-  end
-  if rawget_value(globals, "_VERSION") == "Lua 5.1" then return "loaders" end
-  if type_value(package_table) == "table"
-    and type_value(rawget_value(package_table, "searchers")) == "table" then
-    return "searchers"
-  end
-  return "loaders"
+local function package_field()
+  return rawget_value(globals, "_VERSION") == "Lua 5.1" and "loaders" or "searchers"
 end
 
 local function sequence_length(value, limit)
   local length = 0
   while length < limit do
-    if rawget_value(value, length + 1) == nil then
+    if rawequal_value(rawget_value(value, length + 1), nil) then
       return length, false, length + 1
     end
     length = length + 1
   end
-  if rawget_value(value, length + 1) == nil then
+  if rawequal_value(rawget_value(value, length + 1), nil) then
     return length, false, length + 1
   end
   return length, true, nil
@@ -690,7 +707,7 @@ end
 
 local function has_searchers_after(searchers, terminator, limit)
   local scanned, key = 0, next_value(searchers)
-  while key ~= nil and scanned < limit do
+  while not rawequal_value(key, nil) and scanned < limit do
     scanned = scanned + 1
     if type_value(key) == "number" and key > terminator
       and key == math_floor(key) then
@@ -698,7 +715,7 @@ local function has_searchers_after(searchers, terminator, limit)
     end
     key = next_value(searchers, key)
   end
-  return false, key ~= nil
+  return false, not rawequal_value(key, nil)
 end
 
 local function function_description(value, include_debug_metadata)
@@ -717,7 +734,7 @@ local function function_description(value, include_debug_metadata)
   if include_debug_metadata then
     local source = rawget_value(info, "source")
     if type_value(source) == "string" then
-      result.source = string_sub(source, 1, 4096)
+      result.source = bounded_string(source, 4096)
       if #source > 4096 then result.source_truncated = true end
     end
     local line = rawget_value(info, "linedefined")
@@ -726,17 +743,25 @@ local function function_description(value, include_debug_metadata)
   return result
 end
 
+local function lua_type_name(value)
+  return value == "nil" or value == "string" or value == "number"
+    or value == "boolean" or value == "table" or value == "function"
+    or value == "userdata" or value == "thread"
+end
+
 local function collect_named(table_value, limit)
   local result, count, scanned, bytes, truncated = json_array(), 0, 0, 0, false
   if type_value(table_value) ~= "table" then return result, false end
   local key, value = next_value(table_value)
-  while key ~= nil do
+  while not rawequal_value(key, nil) do
     scanned = scanned + 1
     if scanned > limit then
       truncated = true
       break
     end
-    if type_value(key) == "string" then
+    if type_value(key) == "string" and not lua_type_name(type_value(value)) then
+      truncated = true
+    elseif type_value(key) == "string" then
       count = count + 1
       if #key > SNAPSHOT_NAME_LIMIT or bytes + #key > SNAPSHOT_NAME_BYTES then
         truncated = true
@@ -746,21 +771,21 @@ local function collect_named(table_value, limit)
       result[#result + 1] = {
         name = key,
         value_type = type_value(value),
-        truthy = value ~= false,
+        truthy = not not value,
       }
     end
     key, value = next_value(table_value, key)
-    if scanned >= limit and key ~= nil then
+    if scanned >= limit and not rawequal_value(key, nil) then
       truncated = true
       break
     end
   end
-  sort(result, function(a, b) return a.name < b.name end)
+  sort(result, function(a, b) return bytewise_less(a.name, b.name) end)
   return result, truncated, count
 end
 
 local function describe_searchers(package_table, limit, include_debug_metadata)
-  local field = package_field(package_table)
+  local field = package_field()
   local searchers = type_value(package_table) == "table"
     and rawget_value(package_table, field) or nil
   local result = {
@@ -784,7 +809,11 @@ local function describe_searchers(package_table, limit, include_debug_metadata)
     if description ~= nil then
       for key, item in next_value, description do entry[key] = item end
     end
-    result.entries[#result.entries + 1] = entry
+    if lua_type_name(entry.value_type) then
+      result.entries[#result.entries + 1] = entry
+    else
+      result.truncated = true
+    end
   end
   if terminator ~= nil then
     result.terminated_at = terminator
@@ -805,6 +834,7 @@ function M.snapshot(options)
     and rawget_value(jit_table, "version") or nil
   local raw_version = rawget_value(globals, "_VERSION")
   local version, version_truncated = bounded_string(raw_version, 256)
+  if not lua_type_name(type_value(raw_version)) then version_truncated = true end
   local implementation, implementation_truncated
   if type_value(jit_version) == "string" then
     implementation, implementation_truncated = bounded_string(jit_version, 256)
@@ -814,7 +844,7 @@ function M.snapshot(options)
   end
   local runtime = {
     version = version,
-    version_type = type_value(raw_version),
+    version_type = lua_type_name(type_value(raw_version)) and type_value(raw_version) or nil,
     version_truncated = version_truncated or nil,
     implementation = implementation,
     implementation_truncated = implementation_truncated or nil,
@@ -830,6 +860,7 @@ function M.snapshot(options)
       "CWD, environment values and native loader state are not queried.",
       "Runtime and package strings are bounded; truncated fields are marked.",
       "Loaded and preloaded values are represented by type and truthiness only.",
+      "Runtime-specific types outside the snapshot schema (such as cdata) are omitted and mark the affected list truncated.",
       "Registered adapter metadata is listed without invoking adapter callbacks.",
     }),
     adapters = adapter_listing(),
@@ -883,7 +914,7 @@ end
 local function has_only_fields(value, allowed)
   if type_value(value) ~= "table" then return false end
   local key = next_value(value)
-  while key ~= nil do
+  while not rawequal_value(key, nil) do
     if type_value(key) ~= "string" or allowed[key] ~= true then return false end
     key = next_value(value, key)
   end
@@ -894,7 +925,7 @@ local function dense_array(value, item_check)
   if type_value(value) ~= "table" then return false end
   local count, maximum = 0, 0
   local key = next_value(value)
-  while key ~= nil do
+  while not rawequal_value(key, nil) do
     if type_value(key) ~= "number" or key < 1 or key > 100000
       or key ~= math_floor(key) then return false end
     count = count + 1
@@ -916,12 +947,6 @@ local function snapshot_envelope(value)
     and rawget_value(value, "observation") == "cooperative-live"
     and type_value(rawget_value(value, "runtime")) == "table"
     and type_value(rawget_value(value, "package")) == "table"
-end
-
-local function lua_type_name(value)
-  return value == "nil" or value == "string" or value == "number"
-    or value == "boolean" or value == "table" or value == "function"
-    or value == "userdata" or value == "thread"
 end
 
 local function valid_module_entry(item)
@@ -1416,7 +1441,7 @@ function M.redact_snapshot(snapshot, options)
     end
     local count, maximum = 0, 0
     local key, value = next_value(prefixes)
-    while key ~= nil do
+    while not rawequal_value(key, nil) do
       if type_value(key) ~= "number" or key < 1 or key > 32
         or key ~= math_floor(key) then return nil, "path_prefixes must be a dense array" end
       count = count + 1
@@ -1435,7 +1460,7 @@ function M.redact_snapshot(snapshot, options)
     if count ~= maximum then return nil, "path_prefixes must be a dense array" end
   end
   sort(prefix_values, function(a, b)
-    if #a == #b then return a < b end
+    if #a == #b then return bytewise_less(a, b) end
     return #a > #b
   end)
   local path_tokens = {}
@@ -1468,7 +1493,7 @@ function M.redact_snapshot(snapshot, options)
     end
   end
   sort(module_names, function(a, b)
-    if #a == #b then return a < b end
+    if #a == #b then return bytewise_less(a, b) end
     return #a > #b
   end)
   local module_tokens = {}
@@ -1488,7 +1513,7 @@ function M.redact_snapshot(snapshot, options)
     "Automatic redaction cannot guarantee removal of every secret in arbitrary diagnostic text."
   local state = { seen = {}, nodes = 0, entries = 0 }
   local function transform(value, depth, scope)
-    if value == JSON_NULL then return JSON_NULL end
+    if rawequal_value(value, JSON_NULL) then return JSON_NULL end
     local kind = type_value(value)
     if kind == "string" then
       if scope == "module-entry" and module_tokens[value] ~= nil then
@@ -1504,7 +1529,7 @@ function M.redact_snapshot(snapshot, options)
     state.seen[value] = true
     local output = JSON_ARRAYS[value] == true and json_array() or {}
     local key, child = next_value(value)
-    while key ~= nil do
+    while not rawequal_value(key, nil) do
       state.entries = state.entries + 1
       if state.entries > limits.entry_limit then
         state.seen[value] = nil
@@ -1548,7 +1573,7 @@ local function bounded_array_length(value, limit)
   for index = 1, limit do
     if rawget_value(value, index) == nil then
       local key, scanned = next_value(value), 0
-      while key ~= nil and scanned < limit do
+      while not rawequal_value(key, nil) and scanned < limit do
         scanned = scanned + 1
         if type_value(key) ~= "number" or key < 1 or key >= index
           or key ~= math_floor(key) then
@@ -1556,11 +1581,11 @@ local function bounded_array_length(value, limit)
         end
         key = next_value(value, key)
       end
-      return index - 1, key ~= nil
+      return index - 1, not rawequal_value(key, nil)
     end
   end
   local key, scanned = next_value(value), 0
-  while key ~= nil and scanned < limit do
+  while not rawequal_value(key, nil) and scanned < limit do
     scanned = scanned + 1
     if type_value(key) ~= "number" or key < 1 or key > limit
       or key ~= math_floor(key) then
@@ -1568,7 +1593,7 @@ local function bounded_array_length(value, limit)
     end
     key = next_value(value, key)
   end
-  return limit, key ~= nil
+  return limit, not rawequal_value(key, nil)
 end
 
 function M.compare_snapshots(left, right, options)
@@ -1722,7 +1747,7 @@ function M.compare_snapshots(left, right, options)
       for name in next_value, after_map do
         if not seen[name] then names[#names + 1] = name end
       end
-      sort(names)
+      sort(names, bytewise_less)
       for _, name in ipairs_values(names) do
         local before, after = before_map[name], after_map[name]
         local path = "/context/environment/variables/" .. pointer_component(name)
@@ -1811,7 +1836,7 @@ function M.compare_snapshots(left, right, options)
       for name in next_value, after_map do
         if not seen[name] then names[#names + 1] = name end
       end
-      sort(names)
+      sort(names, bytewise_less)
       for _, name in ipairs_values(names) do
         local before = before_map[name]
         local after = after_map[name]
@@ -1860,10 +1885,8 @@ local function message_text(value, options)
   if field_options(options, "include_messages") ~= true or type_value(value) ~= "string" then
     return nil, false, false
   end
-  if not valid_utf8(value) then return nil, true, false end
   local limit = bounded_integer(field_options(options, "message_limit"), 512, 4096)
-  local prefix, truncated = utf8_prefix(value, limit)
-  return prefix, false, truncated
+  return observed_string(value, limit)
 end
 
 local function add_message(fields, field, value, options)
@@ -1873,25 +1896,67 @@ local function add_message(fields, field, value, options)
   if truncated then fields[field .. "_truncated"] = true end
 end
 
-function M.probe_searchers(name, options)
-  if type_value(name) ~= "string" then
-    return nil, "module name must be a string"
-  end
-  local name_limit = bounded_integer(field_options(options, "name_limit"), 4096, 65536)
-  if #name > name_limit then return nil, "module name exceeds the diagnostic limit" end
+local function valid_probe_name(name, options)
+  if type_value(name) ~= "string" then return nil, "module name must be a string" end
+  local limit = bounded_integer(field_options(options, "name_limit"), 4096, 65536)
+  if #name > limit then return nil, "module name exceeds the diagnostic limit" end
   if not valid_utf8(name) then return nil, "module name is not valid UTF-8" end
+  return true
+end
+
+local function entry_evidence(t, name)
+  local field_type = type_value(t)
+  if field_type ~= "table" then return { table_type = field_type } end
+  local value = rawget_value(t, name)
+  return { table_type = field_type, value_type = type_value(value),
+    present = not rawequal_value(value, nil), truthy = not not value }
+end
+
+function M.inspect(name, options)
+  local ok, err = valid_probe_name(name, options)
+  if not ok then return nil, err end
+  local pkg = rawget_value(globals, "package")
+  if type_value(pkg) ~= "table" then return nil, "package table is unavailable" end
+  local loaded, preload = rawget_value(pkg, "loaded"), rawget_value(pkg, "preload")
+  local report = {
+    schema_version = 1, operation = "inspect-module", observation = "cooperative-live",
+    module = name, loaded = entry_evidence(loaded, name), preload = entry_evidence(preload, name),
+    registry = { status = "not-requested" },
+  }
+  if field_options(options, "include_registry") ~= true then return report end
+  report.registry.status = "unavailable"
+  if type_value(debug_getregistry) ~= "function" then return report end
+  local observed, registry = protected_call(debug_getregistry)
+  if not observed or type_value(registry) ~= "table" then return report end
+  local reg = report.registry
+  reg.status = "observed"
+  for _, pair in ipairs_values({ { "loaded", "_LOADED" }, { "preload", "_PRELOAD" } }) do
+    local value = rawget_value(registry, pair[2])
+    local evidence = entry_evidence(value, name)
+    reg[pair[1]] = evidence
+    if type_value(value) == "table" then
+      evidence.same_public_table = rawequal_value(value, rawget_value(pkg, pair[1]))
+    end
+  end
+  return report
+end
+
+function M.probe_searchers(name, options)
+  local ok, err = valid_probe_name(name, options)
+  if not ok then return nil, err end
+  if string_find(name, "\0", 1, true) then return nil, "module name contains a NUL byte" end
 
   local package_table = rawget_value(globals, "package")
   if type_value(package_table) ~= "table" then
     return nil, "package table is unavailable"
   end
-  local field = package_field(package_table)
+  local field = package_field()
   local searchers = rawget_value(package_table, field)
   if type_value(searchers) ~= "table" then
     return nil, "package." .. field .. " is not a table"
   end
   local limit = bounded_integer(field_options(options, "searcher_limit"), 256, 4096)
-  local length, more_searchers, terminator = sequence_length(searchers, limit)
+  local length, _, terminator = sequence_length(searchers, limit)
   local unreachable, tail_scan_truncated = false, false
   if terminator ~= nil then
     unreachable, tail_scan_truncated = has_searchers_after(searchers, terminator, limit)
@@ -1899,16 +1964,13 @@ function M.probe_searchers(name, options)
   local runtime_raw = rawget_value(globals, "_VERSION")
   local runtime_value_type = type_value(runtime_raw)
   local runtime_version = runtime_value_type == "string" and runtime_raw or nil
-  local runtime_invalid_utf8 = runtime_value_type == "string"
-    and not valid_utf8(runtime_version)
-  local runtime_truncated = false
-  if runtime_invalid_utf8 then
-    runtime_version = nil
-  elseif runtime_version ~= nil and #runtime_version > 256 then
-    runtime_version, runtime_truncated = utf8_prefix(runtime_version, 256)
+  local runtime_invalid_utf8, runtime_truncated = false, false
+  if runtime_version ~= nil then
+    runtime_version, runtime_invalid_utf8, runtime_truncated = observed_string(runtime_version, 256)
   end
   local loaded = rawget_value(package_table, "loaded")
-  local loaded_value = type_value(loaded) == "table" and rawget_value(loaded, name) or nil
+  local loaded_value
+  if type_value(loaded) == "table" then loaded_value = rawget_value(loaded, name) end
   local report = {
     schema_version = 1,
     operation = "probe-searchers",
@@ -1929,20 +1991,22 @@ function M.probe_searchers(name, options)
       "Does not inspect runtime registry tables or custom require implementations.",
     }),
   }
-  if loaded_value ~= nil and loaded_value ~= false then
+  if loaded_value then
     report.outcome = "already-loaded"
     report.loaded_value_type = type_value(loaded_value)
     return report
   end
 
-  for index = 1, length do
+  for index = 1, limit + 1 do
     local searcher = rawget_value(searchers, index)
-    if type_value(searcher) ~= "function" then
-      report.searchers[#report.searchers + 1] = {
-        index = index, outcome = "invalid-searcher", value_type = type_value(searcher),
-      }
-      report.outcome = "searcher-error"
-      report.error = { kind = "invalid-searcher" }
+    if rawequal_value(searcher, nil) then
+      report.stopped_at = index
+      report.outcome = "not-found"
+      return report
+    elseif index > limit then
+      report.stopped_at = index
+      report.searchers_truncated = true
+      report.outcome = "uncertain"
       return report
     end
     local results = pack(protected_call(searcher, name))
@@ -1968,7 +2032,7 @@ function M.probe_searchers(name, options)
       report.outcome = "loader-selected"
       report.selected_searcher = index
       return report
-    elseif returned_type == "string" then
+    elseif returned_type == "string" or returned_type == "number" then
       entry.outcome = "miss"
       add_message(entry, "message", returned, options)
     else
@@ -1976,9 +2040,6 @@ function M.probe_searchers(name, options)
     end
     report.searchers[#report.searchers + 1] = entry
   end
-  report.outcome = more_searchers and "uncertain" or "not-found"
-  if more_searchers then report.searchers_truncated = true end
-  return report
 end
 
 local active_trace
@@ -2013,46 +2074,87 @@ local function return_description(results, offset)
   local first = results[offset]
   local value_type = type_value(first)
   if first == nil then return "nil", value_type end
-  if value_type == "string" then return "miss", value_type end
+  if value_type == "string" or value_type == "number" then return "miss", value_type end
   if value_type == "function" then return "loader", value_type end
   return "other", value_type
 end
 
+local function trace_thread()
+  return (coroutine_running and coroutine_running()) or false
+end
+
+local function describe_tuple(fields, key, ...)
+  local n = pack_select("#", ...)
+  fields[key .. "_count"] = n
+  local types = {}
+  for i = 1, math_min(n, 16) do types[i] = type_value((pack_select(i, ...))) end
+  fields[key .. "_types"] = table_concat(types, ",")
+  if n > 16 then fields[key .. "_types_truncated"] = true end
+end
+
+local function describe_results(fields, key, result)
+  local n = result.n - 1
+  fields[key .. "_count"] = n
+  local types = {}
+  for i = 1, math_min(n, 16) do types[i] = type_value(result[i + 1]) end
+  fields[key .. "_types"] = table_concat(types, ",")
+  if n > 16 then fields[key .. "_types_truncated"] = true end
+end
+
+local function describe_callback(fields, callback, trace)
+  if not trace.debug_metadata then return end
+  for key, value in next_value, function_description(callback, true) do fields[key] = value end
+end
+
 local function event(trace, kind, fields)
   if not trace.active then return end
-  if #trace.events >= trace.event_limit then
+  if trace.byte_limit_hit or #trace.events >= trace.event_limit then
     trace.truncated = true
     return
   end
-  local item = { sequence = #trace.events + 1, kind = kind, depth = trace.depth }
+  local item = { sequence = #trace.events + 1, kind = kind, depth = trace.depths[trace_thread()] or 0 }
   for key, value in next_value, fields or {} do
     local value_type = type_value(value)
     if value_type == "string" then
-      if not valid_utf8(value) then
-        item[key .. "_invalid_utf8"] = true
-      elseif #value > TRACE_STRING_LIMIT then
-        local prefix, truncated = utf8_prefix(value, TRACE_STRING_LIMIT)
-        item[key] = prefix
-        if truncated then item[key .. "_truncated"] = true end
-      else
-        item[key] = value
-      end
+      local prefix, invalid, truncated = observed_string(value, TRACE_STRING_LIMIT)
+      item[key] = prefix
+      if invalid then item[key .. "_invalid_utf8"] = true end
+      if truncated then item[key .. "_truncated"] = true end
     elseif value_type == "number" or value_type == "boolean" then
       item[key] = value
     end
   end
+  local size = 96
+  for key, value in next_value, item do
+    size = size + #key + (type_value(value) == "string" and #value or 16)
+  end
+  if trace.bytes + size > trace.byte_limit then
+    trace.truncated = true
+    trace.byte_limit_hit = true
+    return
+  end
+  trace.bytes = trace.bytes + size
   trace.events[#trace.events + 1] = item
 end
 
 local function wrap_loader(trace, loader, index, module_name)
   local wrapper
   wrapper = function(...)
-    if not trace.active then return loader(...) end
-    event(trace, "loader-start", { searcher = index, module = module_name })
+    if not trace.active or trace.byte_limit_hit then return loader(...) end
+    local thread = trace_thread()
+    local depth = trace.depths[thread] or 0
+    if depth >= trace.depth_limit then
+      trace.truncated = true
+      return loader(...)
+    end
+    local start_fields = { searcher = index, module = module_name }
+    describe_tuple(start_fields, "argument", ...)
+    describe_callback(start_fields, loader, trace)
+    event(trace, "loader-start", start_fields)
     local started = trace_clock()
-    trace.depth = trace.depth + 1
+    trace.depths[thread] = depth + 1
     local result = pack(protected_call(loader, ...))
-    trace.depth = trace.depth - 1
+    trace.depths[thread] = depth
     if not result[1] then
       local fields = {
         searcher = index,
@@ -2073,6 +2175,7 @@ local function wrap_loader(trace, loader, index, module_name)
     for key, value in next_value, trace_duration(trace, started) do
       fields[key] = value
     end
+    describe_results(fields, "result", result)
     event(trace, "loader-finish", fields)
     return unpack_values(result, 2, result.n)
   end
@@ -2082,18 +2185,23 @@ end
 local function wrap_searcher(trace, searcher, index, load_trace)
   local wrapper
   wrapper = function(...)
-    if not trace.active then return searcher(...) end
-    if trace.depth >= trace.depth_limit then
+    if not trace.active or trace.byte_limit_hit then return searcher(...) end
+    local thread = trace_thread()
+    local depth = trace.depths[thread] or 0
+    if depth >= trace.depth_limit then
       trace.truncated = true
       return searcher(...)
     end
-    local args = pack(...)
-    local module_name = type_value(args[1]) == "string" and args[1] or nil
-    event(trace, "searcher-start", { searcher = index, module = module_name })
+    local first_argument = ...
+    local module_name = type_value(first_argument) == "string" and first_argument or nil
+    local start_fields = { searcher = index, module = module_name }
+    describe_tuple(start_fields, "argument", ...)
+    describe_callback(start_fields, searcher, trace)
+    event(trace, "searcher-start", start_fields)
     local started = trace_clock()
-    trace.depth = trace.depth + 1
-    local result = pack(protected_call(searcher, unpack_values(args, 1, args.n)))
-    trace.depth = trace.depth - 1
+    trace.depths[thread] = depth + 1
+    local result = pack(protected_call(searcher, ...))
+    trace.depths[thread] = depth
     if not result[1] then
       local fields = {
         searcher = index, module = module_name,
@@ -2114,6 +2222,7 @@ local function wrap_searcher(trace, searcher, index, load_trace)
     for key, value in next_value, trace_duration(trace, started) do
       fields[key] = value
     end
+    describe_results(fields, "return", result)
     event(trace, "searcher-result", fields)
     if load_trace and outcome == "loader" then
       result[2] = wrap_loader(trace, result[2], index, module_name)
@@ -2134,7 +2243,7 @@ local function begin_trace(mode, options)
   end
   local package_table = rawget_value(globals, "package")
   if type_value(package_table) ~= "table" then return nil, "package table is unavailable" end
-  local field = package_field(package_table)
+  local field = package_field()
   local searchers = rawget_value(package_table, field)
   if type_value(searchers) ~= "table" then return nil, "package." .. field .. " is not a table" end
   local event_limit = bounded_integer(field_options(options, "event_limit"), 4096, 100000)
@@ -2145,10 +2254,13 @@ local function begin_trace(mode, options)
     options = options,
     include_messages = field_options(options, "include_messages") == true,
     event_limit = event_limit,
+    bytes = 0,
+    byte_limit = bounded_integer(field_options(options, "event_byte_limit"), 4 * 1024 * 1024, 16 * 1024 * 1024),
     depth_limit = depth_limit,
     timing_clock = type_value(os_clock) == "function" and "process-cpu" or "unavailable",
     events = json_array(),
-    depth = 0,
+    depths = setmetatable_value({}, { __mode = "k" }),
+    debug_metadata = field_options(options, "include_debug_metadata") == true,
     truncated = false,
     package_table = package_table,
     field = field,
@@ -2159,6 +2271,7 @@ local function begin_trace(mode, options)
   }
   local index_limit = bounded_integer(field_options(options, "searcher_limit"), 256, 4096)
   local upto, more_searchers, terminator = sequence_length(searchers, index_limit)
+  trace.index_limit, trace.prefix_length = index_limit, upto
   for index = 1, upto do
     local original = rawget_value(searchers, index)
     if type_value(original) == "function" then
@@ -2167,8 +2280,11 @@ local function begin_trace(mode, options)
       trace.wrapper_originals[wrapper] = original
       trace.wrapped_indices[#trace.wrapped_indices + 1] = index
       rawset_value(searchers, index, wrapper)
+    else
+      trace.truncated = true
     end
   end
+  trace.truncated = trace.truncated or more_searchers
   trace.limited_searchers = more_searchers
   trace.searcher_termination = terminator
   trace.unreachable_searchers = false
@@ -2195,6 +2311,7 @@ local function public_trace(trace)
     unreachable_searchers = trace.unreachable_searchers,
     tail_scan_truncated = trace.tail_scan_truncated,
     event_limit = trace.event_limit,
+    event_byte_limit = trace.byte_limit,
     depth_limit = trace.depth_limit,
     timing_clock = trace.timing_clock,
   }
@@ -2233,21 +2350,28 @@ function M.disable_trace()
     local current = rawget_value(trace.searchers, index)
     local original = trace.wrapper_originals[current]
     if original ~= nil then
+      if current ~= trace.wrappers[index].wrapper then changed = changed + 1 end
       rawset_value(trace.searchers, index, original)
       restored = restored + 1
     elseif trace.wrappers[index] ~= nil then
       changed = changed + 1
     end
   end
+  local prefix_length = sequence_length(trace.searchers, trace.index_limit)
+  local field_replaced = not rawequal_value(rawget_value(trace.package_table, trace.field), trace.searchers)
+  local package_replaced = not rawequal_value(rawget_value(globals, "package"), trace.package_table)
   local report = {
     active = false,
     restored = restored,
     changed = changed,
-    searcher_table_replaced = rawget_value(trace.package_table, trace.field) ~= trace.searchers,
-    package_table_replaced = rawget_value(globals, "package") ~= trace.package_table,
+    searcher_table_replaced = field_replaced,
+    package_table_replaced = package_replaced,
     events = M.events(),
-    truncated = trace.truncated,
+    truncated = trace.truncated or field_replaced or package_replaced or changed > 0
+      or prefix_length ~= trace.prefix_length,
   }
+  trace.events, trace.options, trace.package_table, trace.searchers = nil, nil, nil, nil
+  trace.wrappers, trace.wrapper_originals, trace.wrapped_indices = nil, nil, nil
   active_trace = nil
   return report
 end

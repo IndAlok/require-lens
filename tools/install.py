@@ -11,15 +11,15 @@ import shutil
 import stat
 import tempfile
 
+from package_content import DOCUMENTS, HELPERS, public_files
+
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "share/require-lens/install-manifest.txt"
 BASE_FILES = {
-    "bin/require-lens", "bin/require-lens.py",
+    "bin/require-lens", "bin/require-lens.py", "bin/windows_job.py",
     "share/require-lens/require-lens.lua", "share/require-lens/VERSION",
-    "share/require-lens/diagnostics.lua", "share/require-lens/compile-probe.lua",
-    "share/require-lens/source-deps.lua",
-    *("share/doc/require-lens/" + name for name in
-      ("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "CHANGELOG.md")),
+    *("share/require-lens/" + name for name in HELPERS),
+    *("share/doc/require-lens/" + name for name in DOCUMENTS),
 }
 TREES = ("share/doc/require-lens/docs/", "share/doc/require-lens/examples/")
 
@@ -76,57 +76,14 @@ def read_manifest(manifest):
 
 
 def source_files():
-    if (ROOT / "build/require-lens.lua").is_file():
-        bundle = ROOT / "build/require-lens.lua"
-        documentation = ROOT / "docs"
-    else:
-        bundle = ROOT / "share/require-lens/require-lens.lua"
-        documentation = ROOT / "docs"
-        if not documentation.is_dir():
-            documentation = ROOT / "share/doc/require-lens/docs"
-    if not bundle.is_file():
-        raise ValueError("run make build before installing")
-    diagnostics = ROOT / "src/diagnostics.lua"
-    if not diagnostics.is_file():
-        diagnostics = ROOT / "share/require-lens/diagnostics.lua"
-    if not diagnostics.is_file():
-        raise ValueError("diagnostics library is missing from the package")
-    compile_probe = ROOT / "src/compile-probe.lua"
-    if not compile_probe.is_file():
-        compile_probe = ROOT / "share/require-lens/compile-probe.lua"
-    if not compile_probe.is_file():
-        raise ValueError("compile-only source helper is missing from the package")
-    source_deps = ROOT / "src/source_deps.lua"
-    if not source_deps.is_file():
-        source_deps = ROOT / "share/require-lens/source-deps.lua"
-    if not source_deps.is_file():
-        raise ValueError("source dependency scanner is missing from the package")
-    sources = {
-        "bin/require-lens": ROOT / "bin/require-lens",
-        "bin/require-lens.py": ROOT / "bin/require-lens.py",
-        "share/require-lens/VERSION": ROOT / "VERSION",
-        "share/require-lens/require-lens.lua": bundle,
-        "share/require-lens/diagnostics.lua": diagnostics,
-        "share/require-lens/compile-probe.lua": compile_probe,
-        "share/require-lens/source-deps.lua": source_deps,
-    }
-    for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "CHANGELOG.md"):
-        sources[f"share/doc/require-lens/{name}"] = ROOT / name
-    for path in sorted(documentation.rglob("*")):
-        if path.is_symlink():
-            raise ValueError(f"symbolic link in package source: {path}")
-        if path.is_file():
-            relative = TREES[0] + path.relative_to(documentation).as_posix()
-            validate_relative(relative)
-            sources[relative] = path
-    examples = ROOT / "examples"
-    for path in sorted(examples.rglob("*")):
-        if path.is_symlink():
-            raise ValueError(f"symbolic link in package source: {path}")
-        if path.is_file():
-            relative = TREES[1] + path.relative_to(examples).as_posix()
-            validate_relative(relative)
-            sources[relative] = path
+    sources = {"bin/require-lens": ROOT / "bin/require-lens"}
+    for name, path in public_files(ROOT).items():
+        if name == "VERSION":
+            name = "share/require-lens/VERSION"
+        elif name in DOCUMENTS or name.startswith(("docs/", "examples/")):
+            name = "share/doc/require-lens/" + name
+        validate_relative(name)
+        sources[name] = path
     return sources
 
 
@@ -153,7 +110,7 @@ def install_or_remove(action, prefix):
             staged = Path(temporary.name)
         try:
             shutil.copyfile(source, staged)
-            staged.chmod(stat.S_IMODE(source.stat().st_mode))
+            staged.chmod(0o755 if name.endswith(".sh") or name == "bin/require-lens" else 0o644)
             if name in old:
                 staged.replace(path)
             else:

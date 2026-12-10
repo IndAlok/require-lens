@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/IndAlok/require-lens/blob/main/docs/schemas/require-lens-module-inspection-v1.schema.json",
+  "title": "Require Lens cooperative module inspection v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "operation", "observation", "module", "loaded", "preload", "registry"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "operation": { "const": "inspect-module" },
+    "observation": { "const": "cooperative-live" },
+    "module": { "type": "string", "maxLength": 65536 },
+    "loaded": { "$ref": "#/$defs/publicEntry" },
+    "preload": { "$ref": "#/$defs/publicEntry" },
+    "registry": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["status"],
+          "properties": { "status": { "enum": ["not-requested", "unavailable"] } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["status", "loaded", "preload"],
+          "properties": {
+            "status": { "const": "observed" },
+            "loaded": { "$ref": "#/$defs/registryEntry" },
+            "preload": { "$ref": "#/$defs/registryEntry" }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "luaType": { "enum": ["nil", "boolean", "number", "string", "userdata", "table", "function", "thread", "cdata"] },
+    "entry": {
+      "type": "object", "additionalProperties": false, "required": ["table_type"],
+      "properties": {
+        "table_type": { "$ref": "#/$defs/luaType" },
+        "value_type": { "$ref": "#/$defs/luaType" },
+        "present": { "type": "boolean" },
+        "truthy": { "type": "boolean" },
+        "same_public_table": { "type": "boolean" }
+      },
+      "if": { "properties": { "table_type": { "const": "table" } } },
+      "then": {
+        "required": ["value_type", "present", "truthy"],
+        "if": { "properties": { "value_type": { "const": "nil" } } },
+        "then": { "properties": { "present": { "const": false }, "truthy": { "const": false } } },
+        "else": {
+          "properties": { "present": { "const": true } },
+          "if": { "properties": { "value_type": { "not": { "const": "boolean" } } } },
+          "then": { "properties": { "truthy": { "const": true } } }
+        }
+      },
+      "else": { "maxProperties": 1 }
+    },
+    "publicEntry": { "$ref": "#/$defs/entry", "not": { "required": ["same_public_table"] } },
+    "registryEntry": {
+      "$ref": "#/$defs/entry",
+      "if": { "properties": { "table_type": { "const": "table" } } },
+      "then": { "required": ["same_public_table"] }
+    }
+  }
+}

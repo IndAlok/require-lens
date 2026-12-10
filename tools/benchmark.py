@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import math
@@ -11,6 +13,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import selectors
 import signal
 import shutil
 import statistics
@@ -18,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Optional
 
@@ -46,19 +50,32 @@ def clean_environment() -> dict[str, str]:
     return env
 
 
-def process_peak_rss_kib(pid: int) -> Optional[int]:
-    """Return the kernel-maintained high-water RSS of one live process."""
-    status_path = Path("/proc", str(pid), "status")
-    if not status_path.is_file():
-        return None
-    try:
-        for line in status_path.read_text(encoding="ascii").splitlines():
-            if line.startswith("VmHWM:"):
-                fields = line.split()
-                return int(fields[1]) if len(fields) >= 2 else None
-    except (OSError, ValueError):
-        return None
-    return None
+def process_tree_rss(pid: int, observed: set[int]) -> tuple[int, Optional[int]]:
+    pending, seen = [pid], set()
+    total, direct = 0, None
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        proc = Path("/proc", str(current))
+        try:
+            fields = dict(line.split(":", 1) for line in
+                          (proc / "status").read_bytes().decode("ascii", "replace").splitlines()
+                          if ":" in line)
+            total += int(fields["VmRSS"].split()[0])
+            if current == pid:
+                direct = int(fields["VmHWM"].split()[0])
+            else:
+                observed.add(current)
+            for task in (proc / "task").iterdir():
+                try:
+                    pending.extend(map(int, (task / "children").read_bytes().split()))
+                except FileNotFoundError:
+                    pass
+        except (OSError, KeyError, ValueError):
+            continue
+    return total, direct
 
 
 def signal_process_group(process_group: int, signal_number: int) -> None:
@@ -68,63 +85,90 @@ def signal_process_group(process_group: int, signal_number: int) -> None:
         pass
 
 
-def run_command(command: list[str], *, env: dict[str, str], cwd: Path,
-                timeout: float,
-                collect_rss: bool = False,
-                expected: tuple[int, ...] = (0,)) -> tuple[int, Optional[int], bytes]:
-    process = None
+@contextmanager
+def exit_notification(pid: int):
+    # A pidfd wakes immediately at exit. On older kernels, wait without reaping
+    # so the process-group ID remains ours until cleanup.
+    if hasattr(os, "pidfd_open"):
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            pass
+        else:
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+            return
+    reader, writer = os.pipe()
+    def notify():
+        try:
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        except ChildProcessError:
+            pass
+        finally:
+            os.close(writer)
+    waiter = threading.Thread(target=notify, daemon=True)
+    waiter.start()
     try:
-        with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-            process = subprocess.Popen(command, cwd=cwd, env=env,
-                                        stdin=subprocess.DEVNULL, stdout=stdout_file,
-                                        stderr=stderr_file, start_new_session=True)
-            deadline = time.monotonic() + timeout
-            peak_rss_kib = None
-            if collect_rss:
-                while process.poll() is None:
-                    stdout_size = os.fstat(stdout_file.fileno()).st_size
-                    stderr_size = os.fstat(stderr_file.fileno()).st_size
-                    current_rss = process_peak_rss_kib(process.pid)
-                    if current_rss is not None:
-                        peak_rss_kib = max(peak_rss_kib or 0, current_rss)
-                    if stdout_size > OUTPUT_LIMIT or stderr_size > OUTPUT_LIMIT:
-                        signal_process_group(process.pid, signal.SIGKILL)
-                        process.wait()
-                        raise BenchmarkError("benchmark command exceeded the 16 MiB output limit")
-                    if time.monotonic() >= deadline:
-                        signal_process_group(process.pid, signal.SIGKILL)
-                        process.wait()
-                        raise BenchmarkError(f"timed out after {timeout:g}s: {command[0]}")
-                    time.sleep(0.01)
-            else:
-                try:
-                    process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired as exc:
-                    signal_process_group(process.pid, signal.SIGKILL)
-                    process.wait()
-                    raise BenchmarkError(f"timed out after {timeout:g}s: {command[0]}") from exc
-            signal_process_group(process.pid, signal.SIGKILL)
-            stdout_size = os.fstat(stdout_file.fileno()).st_size
-            stderr_size = os.fstat(stderr_file.fileno()).st_size
-            if stdout_size > OUTPUT_LIMIT or stderr_size > OUTPUT_LIMIT:
-                raise BenchmarkError("benchmark command exceeded the 16 MiB output limit")
-            stdout_file.seek(0)
-            output = stdout_file.read(OUTPUT_LIMIT + 1)
-            stdout_file.seek(max(0, stdout_size - 2000))
-            output_detail = stdout_file.read(2000).decode("utf-8", "replace")
-            stderr_file.seek(max(0, stderr_size - 1000))
-            detail = stderr_file.read(1000).decode("utf-8", "replace")
-            if process.returncode not in expected:
-                raise BenchmarkError(
-                    f"command exited {process.returncode}: {command!r}\n"
-                    f"stderr: {detail}\nstdout tail: {output_detail}")
-        return stdout_size, peak_rss_kib, output
+        yield reader
+    finally:
+        os.close(reader)
+
+
+def run_command(command: list[str], *, env: dict[str, str], cwd: Path,
+                timeout: float, collect_rss: bool = False,
+                expected: tuple[int, ...] = (0,), observations=None
+                ) -> tuple[int, Optional[int], bytes]:
+    try:
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=True)
     except OSError as exc:
         raise BenchmarkError(f"could not run {command[0]}: {exc}") from exc
+    deadline = time.monotonic() + timeout
+    output, errors = bytearray(), bytearray()
+    peak, tree_peak, observed = None, None, set()
+    try:
+        with exit_notification(process.pid) as exited, selectors.DefaultSelector() as events:
+            events.register(exited, selectors.EVENT_READ)
+            events.register(process.stdout, selectors.EVENT_READ, output)
+            events.register(process.stderr, selectors.EVENT_READ, errors)
+            while events.get_map():
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    raise BenchmarkError(f"timed out after {timeout:g}s: {command[0]}")
+                if collect_rss:
+                    tree, direct = process_tree_rss(process.pid, observed)
+                    if direct is not None:
+                        peak = max(peak or 0, direct)
+                    if tree:
+                        tree_peak = max(tree_peak or 0, tree)
+                for key, _ in events.select(min(remain, 0.002) if collect_rss else remain):
+                    if key.fd == exited:
+                        signal_process_group(process.pid, signal.SIGKILL)
+                        events.unregister(key.fd)
+                    else:
+                        data = os.read(key.fd, min(65536, OUTPUT_LIMIT - len(key.data) + 1))
+                        if not data:
+                            events.unregister(key.fd)
+                        elif len(data) + len(key.data) > OUTPUT_LIMIT:
+                            raise BenchmarkError("benchmark command exceeded its output limit")
+                        else:
+                            key.data.extend(data)
     finally:
-        if process is not None and process.poll() is None:
-            signal_process_group(process.pid, signal.SIGKILL)
-            process.wait()
+        signal_process_group(process.pid, signal.SIGKILL)
+        process.wait()
+        process.stdout.close()
+        process.stderr.close()
+    if process.returncode not in expected:
+        raise BenchmarkError(f"command exited {process.returncode}: {command!r}\n"
+                             f"stderr: {errors[-1000:].decode('utf-8', 'replace')}\n"
+                             f"stdout tail: {output[-2000:].decode('utf-8', 'replace')}")
+    if observations is not None and collect_rss:
+        observations.update(sampled_tree_rss_kib=tree_peak,
+                            observed_descendants=len(observed))
+    return len(output), peak, bytes(output)
 
 
 def lua_version(lua: Path, env: dict[str, str], cwd: Path) -> str:
@@ -155,6 +199,15 @@ def lua_startup_environment(identity: str, lua_path: str, c_path: str) -> dict[s
         raise BenchmarkError(f"unsupported runtime identity for path setup: {identity}")
     suffix = version.group(1).replace(".", "_")
     return {f"LUA_PATH_{suffix}": lua_path, f"LUA_CPATH_{suffix}": c_path}
+
+
+def payload_hashes(cli: Path) -> dict[str, str]:
+    root = cli.parent.parent
+    paths = [cli, cli.parent / "require-lens.py", root / "build" / "require-lens.lua",
+             root / "build" / "compile-probe.lua", root / "build" / "source-deps.lua",
+             root / "src" / "diagnostics.lua"]
+    return {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in paths if path.is_file()}
 
 
 def source_metadata(env: dict[str, str]) -> dict:
@@ -294,6 +347,8 @@ def measure(name: str, operation, repetitions: int,
         "median_ms_per_operation": round(statistics.median(elapsed) / operations_per_sample, 3),
         "median_output_bytes": int(statistics.median(output_sizes)),
         "peak_rss_kib": memory_sample.get("peak_rss_kib"),
+        "sampled_tree_rss_kib": memory_sample.get("sampled_tree_rss_kib"),
+        "observed_descendants": memory_sample.get("observed_descendants"),
     }
     if details:
         keys = details[0].keys()
@@ -305,6 +360,69 @@ def measure(name: str, operation, repetitions: int,
     return result
 
 
+def compare_basic(cli_before: Path, cli_after: Path, lua: Path, work: Path,
+                  env: dict[str, str], repetitions: int, timeout: float) -> dict:
+    module_path = make_fixture(work / "modules", "bench_target")
+    env = {**env, "LUA_PATH": str(module_path.parent / "?.lua"), "LUA_CPATH": str(work / "?.so")}
+    trace = work / "tool-invocations"
+    wrappers = work / "tools"
+    wrappers.mkdir()
+    for name in ("timeout", "stat", "readelf", "head"):
+        wrapper = wrappers / name
+        wrapper.write_text("#!/bin/sh\n" + f"printf '%s\\n' {name} >> \"$RL_BENCH_TRACE\"\n"
+                           + f'exec /usr/bin/{name} "$@"\n', encoding="ascii")
+        wrapper.chmod(0o755)
+
+    def run(cli, profile=False):
+        observed = {}
+        if profile:
+            trace.write_bytes(b"")
+        run_env = {**env, "RL_BENCH_TRACE": str(trace),
+                   "REQUIRE_LENS_TOOL_PATH": str(wrappers)} if profile else env
+        start = time.perf_counter_ns()
+        _, direct_rss, output = run_command([str(cli), "--lua", str(lua), "--format", "json", "bench_target"],
+                                   env=run_env, cwd=work, timeout=timeout,
+                                   collect_rss=profile, observations=observed)
+        elapsed = (time.perf_counter_ns() - start) / 1_000_000
+        report = json.loads(output)
+        if report.get("outcome") != "located" or report.get("selected", {}).get("path") != str(module_path):
+            raise BenchmarkError("CLI did not select the benchmark source file")
+        if profile:
+            observed["direct_rss_kib"] = direct_rss
+            names = trace.read_text(encoding="ascii").splitlines()
+            observed["tool_invocations"] = {name: names.count(name) for name in sorted(set(names))}
+        return elapsed, observed
+
+    launchers = {"before": cli_before, "after": cli_after}
+    payloads = {key: payload_hashes(cli) for key, cli in launchers.items()}
+    samples = {key: [] for key in launchers}
+    for cli in launchers.values():
+        run(cli)
+    for index in range(repetitions):
+        for key in (("before", "after") if index % 2 == 0 else ("after", "before")):
+            elapsed, _ = run(launchers[key])
+            samples[key].append(round(elapsed, 3))
+    variants = {}
+    for key, cli in launchers.items():
+        _, profile = run(cli, True)
+        if payload_hashes(cli) != payloads[key]:
+            raise BenchmarkError("launcher or payload changed during the paired benchmark")
+        variants[key] = {"samples_ms": samples[key], "median_ms": statistics.median(samples[key]),
+                         "p95_ms": percentile(samples[key], .95), "profile": profile,
+                         "payload_sha256": payloads[key]}
+    return {"schema_version": 1, "case": "paired_basic_source_resolution",
+            "measured_at_utc": datetime.now(timezone.utc).isoformat(),
+            "host": {"system": platform.system(), "machine": platform.machine(),
+                     "kernel": platform.release(), "python": platform.python_version()},
+            "runtime": lua_version(lua, env, work), "pairs": repetitions,
+            "order": "alternating AB, BA after one warm-up per launcher",
+            "profile": "separate untimed run using wrappers around /usr/bin tools; RSS and "
+                       "descendant counts are sampled and include instrumentation",
+            "median_paired_difference_ms": round(statistics.median(
+                a - b for a, b in zip(samples["after"], samples["before"])), 3),
+            "variants": variants}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lua", required=True, type=Path,
@@ -313,12 +431,14 @@ def main() -> int:
                         help="measured samples per case (default: 7; minimum: 3)")
     parser.add_argument("--timeout", type=float, default=45,
                         help="per-process timeout in seconds (default: 45)")
+    parser.add_argument("--compare-cli", type=Path,
+                        help="compare a trusted earlier launcher with this build in alternating pairs")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--output", type=Path, help="write JSON results to this file")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("the benchmark suite currently requires Linux")
-    if args.repetitions < 3 or args.timeout <= 0:
+    if args.repetitions < 3 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--repetitions must be at least 3 and --timeout must be positive")
     if not args.lua.is_absolute():
         parser.error("--lua must be an absolute path")
@@ -331,6 +451,20 @@ def main() -> int:
     env = clean_environment()
     with tempfile.TemporaryDirectory(prefix="require-lens-bench-") as temporary:
         work = Path(temporary)
+        if args.compare_cli:
+            report = compare_basic(args.compare_cli.resolve(strict=True), CLI, lua, work, env,
+                                   args.repetitions, args.timeout)
+            encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
+            if args.output:
+                args.output.write_text(encoded, encoding="utf-8")
+            if args.format == "json":
+                sys.stdout.write(encoded)
+            else:
+                print("Paired basic source resolution (median ms):")
+                for name, variant in report["variants"].items():
+                    print(f"{name}: {variant['median_ms']:.3f}")
+            return 0
+        payload = payload_hashes(CLI)
         lua_identity = lua_version(lua, env, work)
         path_list_separator = lua_path_list_separator(lua, env, work)
         cli_version = subprocess.run([str(CLI), "--version"], cwd=work, env=env,
@@ -353,17 +487,22 @@ def main() -> int:
 
         def cli_operation(commands: list[tuple[list[str], dict[str, str], tuple[int, ...]]],
                           collect_rss: bool = False):
-            output_bytes, rss_peak = 0, None
+            output_bytes, rss_peak, tree_peak, descendants = 0, None, None, 0
             for command, overrides, accepted in commands:
                 command_env = {**env, **overrides}
+                observed = {}
                 size, rss, _ = run_command(command, env=command_env, cwd=work,
                                            timeout=args.timeout,
                                            collect_rss=collect_rss,
-                                           expected=accepted)
+                                           expected=accepted, observations=observed)
+                if observed.get("sampled_tree_rss_kib") is not None:
+                    tree_peak = max(tree_peak or 0, observed["sampled_tree_rss_kib"])
+                descendants += observed.get("observed_descendants", 0)
                 output_bytes += size
                 if rss is not None:
                     rss_peak = max(rss_peak or 0, rss)
-            return {"output_bytes": output_bytes, "peak_rss_kib": rss_peak}
+            return {"output_bytes": output_bytes, "peak_rss_kib": rss_peak,
+                    "sampled_tree_rss_kib": tree_peak, "observed_descendants": descendants}
 
         def one_cli(launcher: Path, module: str, lua_path: str, c_path: str,
                     extra: tuple[str, ...] = (), accepted: tuple[int, ...] = (0,),
@@ -435,6 +574,12 @@ def main() -> int:
                              lambda collect_rss: cli_operation(multi_commands, collect_rss),
                              args.repetitions, operations_per_sample=len(names)))
 
+        batch = [str(CLI), "--lua", str(lua), "--format", "json", "--modules", *names]
+        cases.append(measure("five_module_batch",
+                             lambda collect_rss: cli_operation(
+                                 [(batch, {"LUA_PATH": many_path, "LUA_CPATH": base_c_path}, (0,))],
+                                 collect_rss), args.repetitions, operations_per_sample=len(names)))
+
         snap_code = work / "snapshot.lua"
         snap_code.write_text(
             "local rl=dofile(arg[1]); local environment={LUA_PATH=false,LUA_CPATH=false}; "
@@ -444,7 +589,7 @@ def main() -> int:
             "environment.LUA_PATH=arg[3]; environment.LUA_CPATH=arg[4] "
             "else environment['LUA_PATH_5_'..minor]=arg[3]; "
             "environment['LUA_CPATH_5_'..minor]=arg[4] end; "
-            "local snapshot=assert(rl.snapshot_context_json(" 
+            "local snapshot=assert(rl.snapshot_context_json("
             "{cwd=arg[2],environment=environment})); "
             "io.write(snapshot)\n", encoding="utf-8")
         snapshot_a, snapshot_b = work / "before.json", work / "after.json"
@@ -487,10 +632,12 @@ def main() -> int:
             command = [str(lua), str(trace_script), mode, str(trace_count), trace_path,
                        str(DIAGNOSTICS)]
             command_env = {**env, "LUA_PATH": trace_path, "LUA_CPATH": base_c_path}
+            observed = {}
             size, rss, output = run_command(command, env=command_env, cwd=work,
-                                            timeout=args.timeout, collect_rss=collect_rss)
+                                            timeout=args.timeout, collect_rss=collect_rss,
+                                            observations=observed)
             fields = output.decode("ascii", "strict").strip().split(",")
-            return {"output_bytes": size, "peak_rss_kib": rss,
+            return {"output_bytes": size, "peak_rss_kib": rss, **observed,
                     "detail": {"module_load_cpu_ms": round(float(fields[0]) * 1000, 3),
                                "trace_events": int(fields[1])}}
 
@@ -528,7 +675,7 @@ def main() -> int:
         if compiler is None or not (include / "lua.h").is_file() or shutil.which("readelf") is None:
             reason = "native benchmarks need a C compiler, matching Lua headers, and GNU readelf"
             for case_name in ("native_symbol_inspection", "embedded_dependency_candidates",
-                              "large_native_binary_16MiB"):
+                              "large_native_binary_16MiB", "native_dependency_graph"):
                 native_cases.append({"name": case_name, "status": "unavailable", "reason": reason})
             cases.extend(native_cases)
         else:
@@ -581,6 +728,12 @@ def main() -> int:
                                  lambda collect_rss: cli_operation(
                                      [(native_cmd, native_env, (0,))], collect_rss),
                                  args.repetitions))
+            native_graph = cli_command(CLI, "bench_native", base_lua_path, native_path,
+                                       extra=("--native-dependencies",))
+            cases.append(measure("native_dependency_graph",
+                                 lambda collect_rss: cli_operation(
+                                     [(native_graph, native_env, (0,))], collect_rss),
+                                 args.repetitions))
             large_root = work / "large-native"
             large_root.mkdir()
             large_module = large_root / "bench_native.so"
@@ -623,8 +776,10 @@ def main() -> int:
                           "status": "unavailable",
                           "reason": "local v1.0.0 git tag is not available"})
 
+        if payload_hashes(CLI) != payload:
+            raise BenchmarkError("launcher or payload changed during the benchmark")
         report = {
-            "schema_version": 1,
+            "schema_version": 2, "payload_sha256": payload,
             "measured_at_utc": datetime.now(timezone.utc).isoformat(),
             "version": VERSION,
             "source": source_metadata(env),
@@ -634,15 +789,15 @@ def main() -> int:
                      "kernel": platform.release(), "python": platform.python_version()},
             "configuration": {"repetitions": args.repetitions, "warmup_samples": 1,
                               "timeout_seconds": args.timeout,
-                              "rss_measurement": "10ms Linux /proc VmHWM polling for direct process",
+                              "rss_measurement": "separate 2ms sampling of direct VmHWM and process-tree VmRSS",
                               "compiler": Path(compiler).name if compiler else None},
             "notes": [
                 "Wall time includes fresh process startup; RSS is collected in a separate pass and does not affect timings.",
-                "RSS is collected during one extra untimed pass; it is the direct process's kernel-maintained high-water mark and excludes child processes.",
+                "Process-tree RSS sums sampled resident sizes, including shared pages; short-lived descendants can be missed. It is not an exact memory peak.",
                 "Filesystem caches are warmed once per case; each measured Lua/CLI process is fresh.",
                 "The comparison baseline is the local v1.0.0 git tag, not a hosted release artifact.",
                 "Tracing benchmarks execute only generated local Lua fixtures.",
-                "The CLI currently checks one module per invocation; the five-module case measures five invocations.",
+                "The five-module cases use separate invocations and one batch, respectively.",
             ],
             "cases": cases,
         }

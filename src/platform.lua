@@ -49,12 +49,9 @@ local function split_tool_path(value)
     return { "/usr/bin", "/bin" }
   end
   for part in (value .. ":"):gmatch("(.-):") do
-    if part ~= "" then
+    if part:sub(1, 1) == "/" then
       dirs[#dirs + 1] = part
     end
-  end
-  if #dirs == 0 then
-    return { "/usr/bin", "/bin" }
   end
   return dirs
 end
@@ -104,8 +101,6 @@ function M.new(opts)
   self.timeout_path = opts.timeout_path
   self.source_probe_path = opts.source_probe_path
   self.timeout_seconds = timeout_seconds
-  self.calls = {}
-  self.opens = {}
   self.probed = false
   self.popen_failed = false
   self.command_timed_out = nil
@@ -114,7 +109,6 @@ end
 
 -- Run one fixed command, capturing at most budget+1 bytes. Returns a record.
 function Adapter:_run(command, budget, timeout_seconds)
-  self.calls[#self.calls + 1] = command
   if self.io_popen == nil then
     return { ok = false, output = "", status = nil, popen_failed = true,
              error = "io.popen is unavailable (interpreter built without POSIX support)" }
@@ -123,37 +117,47 @@ function Adapter:_run(command, budget, timeout_seconds)
   timeout_seconds = timeout_seconds or self.timeout_seconds
   if self.timeout_path ~= nil then
     bounded_command = "LC_ALL=C " .. util.shellquote(self.timeout_path)
-      .. " --verbose --kill-after=" .. BUDGET.tool_kill_grace_seconds .. "s "
+      .. " --kill-after=" .. BUDGET.tool_kill_grace_seconds .. "s "
       .. tostring(timeout_seconds) .. "s"
       .. " /bin/sh -c " .. util.shellquote(command) .. " 2>&1"
   end
+  -- Lua 5.1 does not expose a reliable pclose status. Keep it outside the payload.
+  bounded_command = bounded_command .. "; printf '\\000%03d' \"$?\""
   local ok, pipe = pcall(self.io_popen, bounded_command, "r")
   if not ok or pipe == nil then
     return { ok = false, output = "", status = nil, popen_failed = true,
              error = "io.popen failed (interpreter must be built with POSIX support)" }
   end
-  local data = pipe:read(budget + 1)
+  local data = pipe:read(budget + 5)
   if data == nil then
     data = ""
   end
   local close_ok, how, code = pipe:close()
   local exited_ok, status = normalize_status(close_ok, how, code)
-  local timed_out = data:find("timeout: sending signal", 1, true) ~= nil
-    or (how == "exit" and code == 124)
-  if timed_out then
-    return { ok = false, output = "", status = 124, truncated = false,
-             timed_out = true,
-             error = "inspection command exceeded " .. timeout_seconds .. " seconds" }
-  end
-  if #data > budget then
+  if #data > budget + 4 then
     return { ok = false, output = "", status = status, truncated = true,
              error = "captured output exceeded the " .. budget .. " byte budget" }
+  end
+  local command_status = data:sub(-4, -4) == "\0" and data:sub(-3):match("^%d%d%d$")
+  if not command_status or not exited_ok then
+    return { ok = false, output = "", status = status,
+             error = "inspection command did not return its exit status" }
+  end
+  status = tonumber(command_status)
+  data = data:sub(1, -5)
+  exited_ok = status == 0
+  if self.timeout_path and (status == 124 or status == 137) then
+    return { ok = false, output = "", status = status, truncated = false,
+             timed_out = status == 124 or nil,
+             error = status == 124 and "inspection command exceeded " .. timeout_seconds .. " seconds"
+               or "inspection command ended with status 137 (SIGKILL or matching exit status)" }
   end
   return { ok = exited_ok, output = data, status = status, truncated = false }
 end
 M.Adapter = Adapter
 
 function Adapter:_probe_one(name, wanted)
+  self.status137_probe = nil
   for _, dir in ipairs(self.tool_dirs) do
     local candidate = dir .. "/" .. name
     local command = "LC_ALL=C " .. util.shellquote(candidate) .. " --version 2>&1"
@@ -162,13 +166,17 @@ function Adapter:_probe_one(name, wanted)
       self.popen_failed = true
       return nil
     end
+    if result.status == 137 then
+      self.status137_probe = name
+      return nil
+    end
     if result.timed_out then
       self.command_timed_out = name
       return nil
     end
     if result.ok and not result.truncated then
       local first = result.output:match("^([^\n]*)") or ""
-      if lower(first):find(wanted, 1, true) then
+      if lower(first):sub(1, #wanted) == wanted then
         return candidate
       end
     end
@@ -180,7 +188,7 @@ function Adapter:probe_tools()
   if self.probed then
     return true
   end
-  local timeout_path = self.timeout_path or self:_probe_one("timeout", "gnu coreutils")
+  local timeout_path = self.timeout_path or self:_probe_one("timeout", "timeout (gnu coreutils)")
   if timeout_path == nil then
     if self.popen_failed then
       return nil, {
@@ -189,7 +197,8 @@ function Adapter:probe_tools()
           .. "for bounded inspection commands",
       }
     end
-    local message = self.command_timed_out == "timeout"
+    local message = self.status137_probe == "timeout" and "GNU timeout version check ended with status 137"
+      or self.command_timed_out == "timeout"
       and "GNU timeout did not finish its version check"
       or "GNU timeout (GNU coreutils) not found or not executable; it is required to bound inspection commands"
     return nil, {
@@ -199,7 +208,7 @@ function Adapter:probe_tools()
   end
   self.timeout_path = timeout_path
 
-  local stat_path = self:_probe_one("stat", "gnu coreutils")
+  local stat_path = self:_probe_one("stat", "stat (gnu coreutils)")
   if stat_path == nil then
     if self.popen_failed then
       return nil, {
@@ -208,7 +217,8 @@ function Adapter:probe_tools()
           .. "POSIX support for bounded inspection commands",
       }
     end
-    local message = self.command_timed_out == "stat"
+    local message = self.status137_probe == "stat" and "GNU stat version check ended with status 137"
+      or self.command_timed_out == "stat"
       and "GNU stat did not finish its version check within the command timeout"
       or "GNU stat (GNU coreutils) not found or not executable"
     return nil, {
@@ -217,45 +227,26 @@ function Adapter:probe_tools()
       package = "GNU coreutils",
     }
   end
-  local readelf_path = self:_probe_one("readelf", "gnu")
-  if readelf_path == nil or not lower(readelf_path):find("readelf", 1, true) then
-    self.readelf_error = {
-      tool = "readelf", dirs = self.tool_dirs,
-      message = self.command_timed_out == "readelf"
-        and "GNU readelf did not finish its version check within the command timeout"
-        or "GNU readelf (GNU binutils) not found or not executable",
-      package = "GNU binutils",
-    }
-  else
-    -- The identity check is about the program, not just its name.
-    local verify = self:_run("LC_ALL=C " .. util.shellquote(readelf_path) .. " --version 2>&1", 65536)
-    if not verify.ok or not lower(verify.output):find("readelf", 1, true) then
-      self.readelf_error = {
-        tool = "readelf", dirs = self.tool_dirs,
-        message = verify.error or "GNU readelf (GNU binutils) not found or not executable",
-        package = "GNU binutils",
-      }
-      readelf_path = nil
-    end
-  end
   self.stat_path = stat_path
-
-  local head_path = self:_probe_one("head", "gnu coreutils")
-  if head_path == nil then
-    self.head_error = {
-      tool = "head", dirs = self.tool_dirs,
-      message = self.command_timed_out == "head"
-        and "GNU head did not finish its version check within the command timeout"
-        or "GNU head (GNU coreutils) not found; native header inspection is unavailable",
-      package = "GNU coreutils",
-    }
-  else
-    self.head_path = head_path
-  end
-
-  self.readelf_path = readelf_path
   self.probed = true
   return true
+end
+
+local function optional_tool(self, name, identity, package_name)
+  local path_key, error_key = name .. "_path", name .. "_error"
+  if not self[path_key] and not self[error_key] then
+    self[path_key] = self:_probe_one(name, identity)
+    if not self[path_key] then
+      self[error_key] = {
+        tool = name, dirs = self.tool_dirs, package = package_name,
+        message = self.status137_probe == name and "GNU " .. name .. " version check ended with status 137"
+          or self.command_timed_out == name
+          and "GNU " .. name .. " did not finish its version check within the command timeout"
+          or "GNU " .. name .. " (" .. package_name .. ") not found or not executable",
+      }
+    end
+  end
+  return self[path_key]
 end
 
 local FILE_TYPES = {
@@ -270,11 +261,6 @@ local FILE_TYPES = {
 
 local function parse_stat_output(output)
   local mode_hex, size, file_identity = output:match("^(%x+)|(%d+)|([^\n]+)\n?$")
-  if mode_hex == nil then
-    -- Accept the earlier bounded fixture format as well as the identity-aware
-    -- GNU stat format used by current classification.
-    mode_hex, size = output:match("^(%x+)%s+(%d+)\n?$")
-  end
   if mode_hex == nil then
     return nil
   end
@@ -307,7 +293,6 @@ local function special_limit(path, kind)
 end
 
 function Adapter:classify(path)
-  self.calls[#self.calls + 1] = "classify " .. path
   if path == "" then
     return { kind = "missing", blocks = false, size = nil, empty_template = true }
   end
@@ -338,10 +323,14 @@ function Adapter:classify(path)
         .. BUDGET.stat_output_bytes .. " byte budget.",
     }
   end
+  if result.status == 137 then
+    return { kind = "uninspected", blocks = true, limit = "GNU stat ended with status 137 "
+      .. "for candidate '" .. path .. "'." }
+  end
   if result.timed_out then
     return {
       kind = "uninspected", blocks = true, size = nil,
-      limit = "GNU stat exceeded the " .. BUDGET.tool_timeout_seconds
+      limit = "GNU stat exceeded the " .. self.timeout_seconds
         .. " second command timeout for candidate '" .. path .. "'.",
     }
   end
@@ -349,15 +338,6 @@ function Adapter:classify(path)
   if result.ok then
     local kind, size, file_identity = parse_stat_output(result.output)
     if kind == nil then
-      -- Lua 5.1 reports only whether pclose itself succeeded, not the child
-      -- command's exit status. Classify the trusted stat diagnostic text too,
-      -- so an ordinary missing candidate does not become an inspection limit.
-      local error_kind = stat_error_kind(result.output)
-      if error_kind == "absent" then
-        return { kind = "missing", blocks = false }
-      elseif error_kind == "permission" then
-        return { kind = "unreadable", blocks = true, limit = permission_limit(path) }
-      end
       return {
         kind = "uninspected", blocks = true, size = nil,
         limit = "stat output for candidate '" .. path .. "' could not be parsed.",
@@ -426,7 +406,7 @@ function Adapter:read_prefix(path, limit)
       local ok, err = self:probe_tools()
       if not ok then return nil, err.message end
     end
-    if self.head_path == nil then
+    if not optional_tool(self, "head", "head (gnu coreutils)", "GNU coreutils") then
       return nil, self.head_error and self.head_error.message
         or "GNU head is unavailable for bounded native-header inspection"
     end
@@ -435,7 +415,6 @@ function Adapter:read_prefix(path, limit)
       .. util.shellquote(path) .. " 2>&1"
     local result = self:_run(command, BUDGET.header_capture_bytes,
       BUDGET.header_timeout_seconds)
-    self.opens[#self.opens + 1] = { path = path, header = true, ok = result.ok }
     if not result.ok or result.truncated or result.timed_out then
       return nil, result.error or result.output
     end
@@ -445,7 +424,6 @@ function Adapter:read_prefix(path, limit)
     return result.output
   end
   local data, err = util.readfile_bytes(self.io_open, path, limit, "rb")
-  self.opens[#self.opens + 1] = { path = path, header = true, ok = data ~= nil }
   if data == nil then
     return nil, tostring(err)
   end
@@ -470,10 +448,6 @@ function Adapter:compile_source(path, expected_size, interpreter, expected_ident
     local ok, err = self:probe_tools()
     if not ok then return { kind = "unavailable", reason = err.message } end
   end
-  if self.head_path == nil then
-    return { kind = "unavailable", reason = "GNU head is unavailable" }
-  end
-
   local before = self:classify(path)
   if before.kind ~= "regular" or before.size ~= expected_size
     or before.identity ~= expected_identity then
@@ -485,10 +459,8 @@ function Adapter:compile_source(path, expected_size, interpreter, expected_ident
   local command = "unset LUA_INIT LUA_INIT_5_0 LUA_INIT_5_1 LUA_INIT_5_2 "
     .. "LUA_INIT_5_3 LUA_INIT_5_4 LUA_INIT_5_5 LUA_INIT_5_6 LUA_INIT_5_7 "
     .. "LUA_INIT_5_8 LUA_INIT_5_9 REQUIRE_LENS_SOURCE_DEPENDENCIES "
-    .. "REQUIRE_LENS_SOURCE_FILE; LC_ALL=C "
-    .. util.shellquote(self.head_path)
-    .. " -c " .. tostring(BUDGET.source_bytes + 1) .. " -- "
-    .. util.shellquote(path) .. " 2>/dev/null | REQUIRE_LENS_SOURCE_SIZE=" .. size
+    .. "REQUIRE_LENS_SOURCE_FILE; LC_ALL=C REQUIRE_LENS_SOURCE_FILE=" .. util.shellquote(path)
+    .. " REQUIRE_LENS_SOURCE_SIZE=" .. size
     .. dependency_flag
     .. " " .. util.shellquote(interpreter) .. " -- "
     .. util.shellquote(self.source_probe_path)
@@ -506,6 +478,18 @@ function Adapter:compile_source(path, expected_size, interpreter, expected_ident
     return { kind = "changed" }
   end
   return checked
+end
+
+function Adapter:loader_cache()
+  local result = self:_run("LC_ALL=C /sbin/ldconfig -p 2>/dev/null", 262144)
+  return result.ok and result.output or nil
+end
+
+function Adapter:cwd()
+  local result = self:_run("pwd -P", BUDGET.candidate_path_bytes + 1)
+  if result.ok and not result.truncated and not result.timed_out then
+    return result.output:match("^(/.*)\n$")
+  end
 end
 
 function Adapter:read_header(path)
@@ -534,24 +518,17 @@ function Adapter:self_pid()
   return pid
 end
 
-function Adapter:stat_identity(path)
-  if not self.probed then
-    local ok, err = self:probe_tools()
-    if not ok then
-      return nil, err.message
-    end
-  end
+function Adapter:matches_executable(path)
+  local pid = self:self_pid()
+  if not pid then return nil end
+  if not self.probed and not self:probe_tools() then return nil end
   local command = "LC_ALL=C " .. util.shellquote(self.stat_path)
-    .. " -L -c '%d %i' -- " .. util.shellquote(path) .. " 2>&1"
+    .. " -L -c '%d %i' -- " .. util.shellquote(path) .. " /proc/" .. pid .. "/exe 2>&1"
   local result = self:_run(command, BUDGET.stat_output_bytes)
-  if not result.ok then
-    return nil, result.error or result.output
-  end
-  local dev, ino = result.output:match("^(%d+)%s+(%d+)\n?$")
-  if dev == nil then
-    return nil, "unparseable stat identity for " .. path
-  end
-  return { dev = dev, ino = ino }
+  if not result.ok then return nil end
+  local requested, running = result.output:match("^(%d+ %d+)\n(%d+ %d+)\n$")
+  if not requested then return nil end
+  return requested == running
 end
 
 function Adapter:readelf_dynsyms(path)
@@ -561,7 +538,7 @@ function Adapter:readelf_dynsyms(path)
       return { ok = false, tool_error = err, output = "", status = nil, truncated = false }
     end
   end
-  if self.readelf_path == nil then
+  if not optional_tool(self, "readelf", "gnu readelf (", "GNU binutils") then
     return {
       ok = false, tool_error = self.readelf_error or {
         tool = "readelf", message = "GNU readelf is unavailable", package = "GNU binutils",
@@ -583,7 +560,7 @@ function Adapter:readelf_dynamic(path)
       return { ok = false, tool_error = err, output = "", status = nil, truncated = false }
     end
   end
-  if self.readelf_path == nil then
+  if not optional_tool(self, "readelf", "gnu readelf (", "GNU binutils") then
     return {
       ok = false, tool_error = self.readelf_error or {
         tool = "readelf", message = "GNU readelf is unavailable", package = "GNU binutils",

@@ -7,6 +7,10 @@ local MAX_INPUT = 1024 * 1024
 local MAX_RECORD = 8 * 1024 * 1024
 local MAX_DEPENDENCIES = 16
 local MAX_OPTIONS = 64
+local MAX_EVENTS = 256
+local MAX_HISTORY_ENTRIES = 64
+local MAX_HISTORY_BYTES = 8 * 1024 * 1024
+local WEAK_VALUES = { __mode = "v" }
 local HEX_DIGITS = "0123456789abcdef"
 local PUC_BYTECODE_HEADERS = {
   ["Lua 5.1"] = 12,
@@ -32,7 +36,11 @@ local function read_file(path, limit)
   if not file then return nil, err end
   local pieces, total = {}, 0
   while true do
-    local chunk = file:read(65536)
+    local chunk, read_err = file:read(65536)
+    if read_err then
+      file:close()
+      return nil, read_err
+    end
     if chunk == nil then break end
     total = total + #chunk
     if total > limit then
@@ -47,9 +55,14 @@ local function read_file(path, limit)
 end
 
 local function field(parts, value)
-  parts[#parts + 1] = tostring(#value)
+  local length = tostring(#value)
+  local size = (parts.bytes or 0) + #length + 1 + #value
+  if size + #MAGIC + 16 > MAX_RECORD then return false end
+  parts.bytes = size
+  parts[#parts + 1] = length
   parts[#parts + 1] = ":"
   parts[#parts + 1] = value
+  return true
 end
 
 local function number_text(value)
@@ -84,8 +97,9 @@ local function option_fingerprint(options)
       return nil, "compiler option '" .. key .. "' is not a scalar"
     end
     if encoded == nil then return nil, "compiler option '" .. key .. "' is not finite" end
-    field(parts, key)
-    field(parts, encoded)
+    if not (field(parts, key) and field(parts, encoded)) then
+      return nil, "compiler options exceed the reference record limit"
+    end
   end
   return table.concat(parts)
 end
@@ -157,15 +171,13 @@ local function make_fingerprint(fennel, module_name, path, source, dependencies,
   local option_text, option_err = option_fingerprint(options)
   if option_text == nil then return nil, option_err end
   local parts = {}
-  field(parts, module_name)
-  field(parts, path)
-  field(parts, source)
-  field(parts, identity_value(rawget_value(fennel, "version")) ~= ""
-    and identity_value(rawget_value(fennel, "version")) or "unknown")
+  local compiler = identity_value(rawget_value(fennel, "version"))
   local identity, identity_err = runtime_identity(cache_context)
   if identity == nil then return nil, identity_err end
-  field(parts, identity)
-  field(parts, option_text)
+  local too_large = "cache fingerprint exceeds the reference record limit"
+  if not (field(parts, module_name) and field(parts, path) and field(parts, source)
+    and field(parts, compiler ~= "" and compiler or "unknown")
+    and field(parts, identity) and field(parts, option_text)) then return nil, too_large end
 
   local max_index = 0
   for index in next, dependencies do
@@ -192,8 +204,7 @@ local function make_fingerprint(fennel, module_name, path, source, dependencies,
     end
     local content, err = read_file(dependency, MAX_INPUT)
     if content == nil then return nil, "tracked dependency unavailable: " .. dependency .. ": " .. tostring(err) end
-    field(parts, dependency)
-    field(parts, content)
+    if not (field(parts, dependency) and field(parts, content)) then return nil, too_large end
     if macro_module ~= nil then
       if macro_dependencies[macro_module] ~= nil then
         return nil, "duplicate tracked macro dependency: " .. macro_module
@@ -201,11 +212,7 @@ local function make_fingerprint(fennel, module_name, path, source, dependencies,
       macro_dependencies[macro_module] = dependency .. "\0" .. content
     end
   end
-  local fingerprint = table.concat(parts)
-  if #fingerprint + #MAGIC + 16 > MAX_RECORD then
-    return nil, "cache fingerprint exceeds the reference record limit"
-  end
-  return fingerprint, macro_dependencies
+  return table.concat(parts), macro_dependencies
 end
 
 local function macro_module_table(fennel)
@@ -245,13 +252,14 @@ local function snapshot_macro_modules(fennel, dependencies)
   return snapshot
 end
 
-local function remember_new_macro_modules(instance, fennel, dependencies, before)
+local function remember_new_macro_modules(remember, fennel, dependencies, before)
   local loaded = macro_module_table(fennel)
   if loaded == nil then return end
   for module_name, signature in pairs(dependencies) do
     local after = rawget_value(loaded, module_name)
     if before[module_name] == nil and after ~= nil then
-      instance.known_macro_modules[module_name] = { value = after, signature = signature }
+      local size = #signature + (type(after) == "string" and #after or 0)
+      remember(module_name, setmetatable({ value = after, signature = signature }, WEAK_VALUES), size)
     end
   end
 end
@@ -272,10 +280,11 @@ local function parse_record(record)
 end
 
 local function load_bytecode(bytecode, path)
-  local loader = loadstring or load
-  if type(loader) ~= "function" then return nil, "runtime has no load function" end
-  if loader == loadstring then return loader(bytecode, "@" .. path) end
-  return loader(bytecode, "@" .. path, "b")
+  local jit = type(rawget(_G, "jit")) == "table"
+  local magic = jit and "\27LJ" or "\27Lua"
+  if bytecode:sub(1, #magic) ~= magic then return nil, "wrong bytecode signature" end
+  if _VERSION == "Lua 5.1" and not jit then return loadstring(bytecode, "@" .. path) end
+  return load(bytecode, "@" .. path, "b")
 end
 
 local function atomic_write(path, record, directory)
@@ -311,13 +320,55 @@ local function atomic_write(path, record, directory)
   return nil, "cannot reserve a temporary cache file"
 end
 
+local function limit(options, key, maximum)
+  local n = rawget_value(options, key)
+  if n == nil then return maximum end
+  assert(type(n) == "number" and n >= 0 and n <= maximum and n == math.floor(n),
+    key .. " must be an integer between 0 and " .. maximum)
+  return n
+end
+
+local function history(instance, max_entries, max_bytes)
+  local values, weights, queue, bytes = {}, {}, {}, 0
+  local function forget(index)
+    local key = table.remove(queue, index)
+    bytes = bytes - weights[key]
+    weights[key], values[key] = nil, nil
+  end
+  local function remember(key, value, size)
+    if weights[key] then
+      for index = 1, #queue do
+        if queue[index] == key then forget(index); break end
+      end
+    end
+    size = size + #key
+    if size > max_bytes or max_entries == 0 then
+      instance.history_truncated = true
+      return
+    end
+    while #queue >= max_entries or bytes + size > max_bytes do
+      forget(1)
+      instance.history_truncated = true
+    end
+    bytes, queue[#queue + 1] = bytes + size, key
+    weights[key], values[key] = size, value
+  end
+  return values, remember
+end
+
 local function add_event(instance, kind, fields)
+  if #instance.events == instance.event_limit then
+    instance.events_truncated = true
+    instance.events_dropped = math.min(instance.events_dropped + 1, 1000000000)
+    if instance.event_limit == 0 then return end
+    table.remove(instance.events, 1)
+  end
   local event = { kind = kind }
   for key, value in pairs(fields or {}) do
-    local value_type = type(value)
-    if value_type == "string" or value_type == "number" or value_type == "boolean" then
-      event[key] = value
+    if type(value) == "string" and #value > 4096 then
+      value, event.truncated = value:sub(1, 4096), true
     end
+    event[key] = value
   end
   instance.events[#instance.events + 1] = event
 end
@@ -345,7 +396,13 @@ function M.new(options)
   assert(type(cache_context) == "string" and #cache_context <= 4096,
     "cache_context must be a string of at most 4096 bytes")
 
-  local instance = { events = {}, previous_fingerprints = {}, known_macro_modules = {} }
+  local instance = { events = {}, events_dropped = 0, events_truncated = false,
+    event_limit = limit(options, "event_limit", MAX_EVENTS), history_truncated = false }
+  local entries = limit(options, "history_limit", MAX_HISTORY_ENTRIES)
+  local bytes = limit(options, "history_bytes", MAX_HISTORY_BYTES)
+  local remember_fingerprint, remember_macro
+  instance.previous_fingerprints, remember_fingerprint = history(instance, entries, bytes)
+  instance.known_macro_modules, remember_macro = history(instance, entries, bytes)
   local function searcher(module_name)
     if type(module_name) ~= "string" or #module_name > 4096 then
       return "module name must be a string of at most 4096 bytes"
@@ -404,7 +461,7 @@ function M.new(options)
               if still_ready then
                 local chunk, bytecode_err = load_bytecode(bytecode, source_path)
                 if chunk then
-                  instance.previous_fingerprints[module_name] = fingerprint
+                  remember_fingerprint(module_name, fingerprint, #fingerprint)
                   add_event(instance, "cache-hit", { module = module_name, path = artifact })
                   return chunk(...)
                 end
@@ -464,13 +521,13 @@ function M.new(options)
       end
       local stable_inputs = fingerprint ~= nil and current_fingerprint == fingerprint
       if stable_inputs then
-        remember_new_macro_modules(instance, fennel, macro_dependencies, macro_modules_before)
+        remember_new_macro_modules(remember_macro, fennel, macro_dependencies, macro_modules_before)
         local ready, cache_reason = macro_cache_ready(instance, fennel, macro_dependencies)
         cache_allowed = cache_allowed and ready
         if not ready then
           add_event(instance, "cache-bypass", { module = module_name, reason = cache_reason })
         else
-          instance.previous_fingerprints[module_name] = fingerprint
+          remember_fingerprint(module_name, fingerprint, #fingerprint)
         end
       else
         cache_allowed = false

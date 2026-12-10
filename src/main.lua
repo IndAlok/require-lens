@@ -11,8 +11,10 @@ local rules = require("rules")
 local render = require("render")
 local dependency_graph = require("dependency_graph")
 
+local native_graph = require("native_graph")
+
 local M = {}
-M.VERSION = "1.0.0"
+M.VERSION = "unknown"
 M.PROGRAM = "require-lens"
 
 local INIT_NAMES = {
@@ -36,6 +38,7 @@ function M.usage()
     "  --lua PATH       Trusted standalone PUC Lua 5.1-5.5 or LuaJIT 2.1 (required)",
     "  --format FORMAT  text (default) or json",
     "  --redact        redact paths and recognized secret values before sharing",
+    "  --native-dependencies  inspect native dependency candidates without loading them",
     "  --source-dependencies  list literal require calls in the selected source file",
     "  --dependency-graph  resolve direct literal require calls from the selected source",
     "  --dependency-graph-depth N  opt in to a recursive graph, with maximum depth 1-3",
@@ -115,6 +118,9 @@ local function parse_args(raw)
       end
       seen["--redact"] = true
       options.redact = true
+    elseif not options_done and arg == "--native-dependencies" then
+      if seen[arg] then util.fail("usage", "option --native-dependencies was given more than once") end
+      seen[arg], options.native_dependencies = true, true
     elseif not options_done and arg == "--source-dependencies" then
       if seen["--source-dependencies"] then
         util.fail("usage", "option --source-dependencies was given more than once")
@@ -201,6 +207,9 @@ local function parse_args(raw)
     end
     options.dependency_graph_depth = tonumber(options.dependency_graph_depth)
   end
+  if options.native_dependencies and options.source_dependencies then
+    util.fail("usage", "--native-dependencies cannot be combined with source dependency options")
+  end
   if #operands == 0 then
     util.fail("usage", "exactly one module name is required per diagnosis")
   elseif #operands > 1 then
@@ -210,6 +219,7 @@ local function parse_args(raw)
   return {
     action = "diagnose", lua = options.lua, format = options.format,
     redact = options.redact,
+    native_dependencies = options.native_dependencies,
     source_dependencies = options.source_dependencies,
     dependency_graph = options.dependency_graph,
     dependency_graph_depth = options.dependency_graph_depth,
@@ -286,6 +296,9 @@ function M.run(raw_args, env, io_tables, version)
     if dump_ok and type(dumped) == "string" then bytecode_reference = dumped end
   end
   local package_table = rawget(global_table, "package")
+  if type(package_table) ~= "table" then
+    util.fail("runtime", "--lua must provide the standard package library")
+  end
   local path_value = rawget(package_table, "path")
   local cpath_value = rawget(package_table, "cpath")
   local config_value = rawget(package_table, "config")
@@ -296,16 +309,18 @@ function M.run(raw_args, env, io_tables, version)
     util.fail("runtime", "--lua must name a supported standalone Lua interpreter "
       .. "(package." .. profile.searchers_field .. " is not a table)")
   end
+  local debug_table = rawget(global_table, "debug")
+  local getinfo = type(debug_table) == "table" and rawget(debug_table, "getinfo") or nil
   local searchers_ok = true
   for index = 1, profile.stock_searcher_count do
     local searcher = rawget(searchers, index)
-    if type(searcher) ~= "function" then
-      searchers_ok = false
+    if type(searcher) == "function" and type(getinfo) == "function" then
+      local ok, info = pcall(getinfo, searcher, "S")
+      if not ok or type(info) ~= "table" or rawget(info, "what") ~= "C" then
+        searchers_ok = false
+      end
     else
-      local debug_table = rawget(global_table, "debug")
-      local getinfo = type(debug_table) == "table" and rawget(debug_table, "getinfo") or nil
-      local info = type(getinfo) == "function" and getinfo(searcher, "S") or nil
-      if info == nil or info.what ~= "C" then searchers_ok = false end
+      searchers_ok = false
     end
   end
   if rawget(searchers, profile.stock_searcher_count + 1) ~= nil then searchers_ok = false end
@@ -349,6 +364,7 @@ function M.run(raw_args, env, io_tables, version)
   local adapter, self_id, identity_limit
   if portable_mode then
     adapter = portable.new()
+    self_id = elf.identify(adapter:read_header(parsed.lua))
   else
     local bundle_path = rawget(raw_args, 0)
     local source_probe_path = nil
@@ -375,19 +391,14 @@ function M.run(raw_args, env, io_tables, version)
       self_id = { kind = "unreadable", reason = self_err }
     end
 
-    local requested_identity = adapter:stat_identity(parsed.lua)
-    local self_pid = adapter:self_pid()
-    local self_identity = nil
-    if self_pid ~= nil then
-      self_identity = adapter:stat_identity("/proc/" .. self_pid .. "/exe")
-    end
-    if requested_identity ~= nil and self_identity ~= nil then
-      if requested_identity.dev ~= self_identity.dev
-        or requested_identity.ino ~= self_identity.ino then
-        identity_limit = "The --lua path '" .. parsed.lua .. "' is not the program running "
-          .. "this diagnosis (/proc/self/exe differs by device and inode). Pass the "
-          .. "interpreter binary itself, not a wrapper or project executable."
-      end
+    local matches = adapter:matches_executable(parsed.lua)
+    if matches == false then
+      identity_limit = "The --lua path '" .. parsed.lua .. "' is not the program running "
+        .. "this diagnosis (/proc/self/exe differs by device and inode). Pass the "
+        .. "interpreter binary itself, not a wrapper or project executable."
+    elseif matches == nil then
+      identity_limit = "The --lua path could not be matched to the running interpreter "
+        .. "by device and inode."
     end
 
   end
@@ -413,6 +424,11 @@ function M.run(raw_args, env, io_tables, version)
   local resolution = resolver.resolve(ctx, adapter)
   if resolution.fatal ~= nil then
     util.fail("tool", "required inspection operation failed: " .. tostring(resolution.fatal))
+  end
+  if parsed.native_dependencies then
+    local graph = native_graph.build(ctx, resolution, adapter, self_id, env("LD_LIBRARY_PATH"), parsed.redact)
+    io_tables.stdout:write(native_graph.render(graph, parsed.format))
+    return graph.status == "inspected" and 0 or 3
   end
   local report = rules.diagnose(ctx, resolution, adapter, runtime)
   if parsed.dependency_graph then

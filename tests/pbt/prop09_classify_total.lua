@@ -14,10 +14,11 @@ local access_outcomes = {
   { name = "other", output = "unexpected\n" },
 }
 
-local function pipe_for(output, ok, how, code)
+local function pipe_for(output, status)
+  output = output .. "\0" .. string.format("%03d", status)
   return {
     read = function(_, n) return output:sub(1, n) end,
-    close = function() return ok, how, code end,
+    close = function() return true, "exit", 0 end,
   }
 end
 
@@ -26,12 +27,12 @@ local function run_case(stat_kind, stat_ok, access_outcome)
   local adapter = platform.new({
     popen = function(command)
       if command:find("test -r", 1, true) then
-        return pipe_for(access_outcome.output, true, "exit", 0)
+        return pipe_for(access_outcome.output, 0)
       elseif stat_ok then
-        return pipe_for(stat_kind.mode .. " 123\n", true, "exit", 0)
+        return pipe_for(stat_kind.mode .. "|123|identity\n", 0)
       end
       return pipe_for("stat: cannot statx 'fixture': Permission denied\n",
-        false, "exit", 1)
+        1)
     end,
     open = function()
       open_calls = open_calls + 1

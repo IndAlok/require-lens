@@ -13,10 +13,12 @@ placeholders such as `<interpreter>`, `<project-path-1>`, `<project-dir-1>` and
 with the path, and redacted path fields never emit `path_hex` or
 `executable_hex`.
 
-For schema v2 reports, the root module name and literal dependency names are
+For schema v2–v4 reports, the root module name and literal dependency names are
 replaced with stable `__rl_redacted_module_N` identifiers. Repeated names keep
 the same identifier, so dependency relationships remain visible without
-exposing those names. Schema v1 module names retain their existing behavior.
+exposing those names. Findings and limits mask matching identifier tokens
+and native entry-point spellings. Schema v1 retains the top-level module
+name; use a v2–v4 report if that name is sensitive.
 
 The redactor also replaces recognized Unix, drive-letter and UNC paths found
 in report text, and masks values assigned to common secret labels such as `token`,

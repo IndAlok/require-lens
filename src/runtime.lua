@@ -23,6 +23,8 @@ local function stock_profile(version)
     searcher_result_count = old_api and 1 or 2,
     loader_argument_count = old_api and 1 or 2,
     require_result_count = modern_path and 2 or 1,
+    cached_result_count = 1,
+    preload_source = old_api and "package-environment" or "registry",
     c_hyphen_rule = old_api and "suffix" or "prefix_then_suffix",
     cycle_guard = old_api and "sentinel" or "none",
     has_c_root_searcher = true,
@@ -31,12 +33,6 @@ local function stock_profile(version)
     native_api_family = "PUC Lua " .. version:sub(-3),
   }
   return profile
-end
-
-local function clone(profile)
-  local copy = {}
-  for key, value in pairs(profile) do copy[key] = value end
-  return copy
 end
 
 -- Returns a capability record, or nil and a stable error message. LuaJIT's
@@ -54,7 +50,8 @@ function M.detect(version, jit_info, math_table)
     return nil, "unrecognized JIT runtime; LuaJIT 2.1 is supported only when jit.version identifies it"
   end
   if type(jit_version) == "string" and jit_version:match("^LuaJIT") then
-    if not jit_version:match("^LuaJIT 2%.1") then
+    if version ~= "Lua 5.1" or (jit_version ~= "LuaJIT 2.1"
+      and not jit_version:match("^LuaJIT 2%.1[%.%-]")) then
       return nil, "unsupported runtime " .. jit_version
         .. "; supported runtimes are PUC Lua 5.1-5.5 and LuaJIT 2.1"
     end
@@ -72,6 +69,8 @@ function M.detect(version, jit_info, math_table)
       searcher_result_count = 1,
       loader_argument_count = 1,
       require_result_count = 1,
+      cached_result_count = 1,
+      preload_source = "package-environment",
       c_hyphen_rule = "suffix",
       cycle_guard = "sentinel",
       has_c_root_searcher = true,
@@ -88,7 +87,6 @@ function M.detect(version, jit_info, math_table)
       .. "; supported runtimes are PUC Lua 5.1-5.5 and LuaJIT 2.1"
   end
 
-  profile = clone(profile)
   local maxinteger = type(math_table) == "table" and rawget(math_table, "maxinteger") or nil
   if type(maxinteger) == "number" then
     profile.integer_representation = maxinteger <= 2147483647 and "int32" or "int64"
@@ -120,6 +118,12 @@ function M.entry_points(name, ignore_mark, profile)
     end
   end
   return "luaopen_" .. converted, nil
+end
+
+function M.bytecode_entry_point(name, ignore_mark, profile)
+  if not profile or profile.family ~= "LuaJIT" then return nil end
+  local entry = M.entry_points(name, ignore_mark, profile)
+  return "luaJIT_BC_" .. entry:sub(#"luaopen_" + 1)
 end
 
 return M

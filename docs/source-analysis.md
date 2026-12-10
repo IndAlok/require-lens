@@ -1,94 +1,62 @@
-# Lua source checks
+# Source checks
 
-For an established Lua-path selection, Require Lens checks source syntax with
-the selected target interpreter's compiler. It compiles at most 1 MiB in a
-separate process, under a five-second timeout, and discards the compiled
-function without calling it. One extra byte is read only to detect an oversized
-file. The helper accepts text only; bytecode is handled
-by the bounded header check described in the [bytecode guide](bytecode.md).
+After the Lua searcher selects a regular file, Require Lens distinguishes text
+from [bytecode](bytecode.md). It asks the selected interpreter to compile at
+most 1 MiB of source in a separate process, with a five-second timeout. The
+compiled function is discarded, never called. A syntax error blocks the
+selected file; successful compilation does not prove the module will load.
 
-A syntax error is a blocker for the observed source file. An accepted chunk
-means only that the target compiler parsed it. Neither result checks runtime
-errors, required modules, computed module names, or code reached only when the
-chunk runs. The report never includes compiler excerpts or source contents.
+The helper reads one extra byte to detect oversize input. It reports no source
+excerpts. Oversize, unreadable or changed files, missing helpers, timeouts and
+invalid helper responses leave the selection uncertain. The resolver compares
+file identity before and after compilation. These checks detect ordinary
+replacement, not changes after the last observation.
 
-The launcher suppresses Lua startup-hook variables for its diagnostic and
-compiler processes. The selected interpreter and Require Lens installation
-are trusted inputs. Parsing runs in a subprocess with a time limit, but this
-is not an OS sandbox or a memory limit; a hostile interpreter is outside the
-static-mode guarantee.
+The Linux helper opens the selected path inside its timed process. Both
+launchers suppress interpreter startup hooks. The portable launcher
+transfers the exact bytes through a private temporary file so Windows does not
+translate line endings. The interpreter and installed helpers must be trusted.
+The byte and time limits are not an OS sandbox or a memory limit.
 
-## Limits and uncertainty
+Source preambles follow the selected runtime. PUC Lua skips a first line
+starting with `#` through LF; 5.2 and later also skip a UTF-8 BOM. The pinned
+[LuaJIT lexer](https://github.com/LuaJIT/LuaJIT/blob/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src/lj_lex.c)
+recognizes a BOM, a `#!` line, and line-number directives. A plain `#` line is
+not a LuaJIT shebang.
 
-The source budget is 1 MiB. Larger files, a missing compiler helper, a timed-out
-compiler, an unreadable file, a file that changes size or type, and malformed
-helper output produce an uncertain result while preserving the selected path.
-The resolver records file identity metadata and compares it before and after
-compilation. This detects ordinary same-size edits and path replacement during
-the check; R20 exercises both timing windows. Path-based inspection is not
-atomic, and a change after the final check or weaker filesystem metadata can
-still invalidate the observation. The report is a snapshot, not a guarantee
-about a later `require()` call.
-
-Source handling follows the target loader's BOM and shebang behavior. Lua 5.1
-does not skip a UTF-8 BOM; PUC Lua 5.2 and later and the tested LuaJIT build
-do. Differential tests compare the compile result against real `require()` on
-the pinned local runtimes. Modified runtimes can differ.
-
-The Linux shell launcher uses GNU `head` and GNU `timeout` for bounded source
-input and compiler execution. The portable launcher reads the file with a
-bounded Python reader, writes those bytes to a private temporary directory,
-and passes the temporary file to the target interpreter in binary mode. The
-temporary directory is removed when the compile-only process ends. This avoids
-Windows text-mode conversion of CRLF while keeping the helper's input byte
-count exact. When the helper, interpreter, or platform mechanism is unavailable,
-Require Lens reports uncertainty instead of claiming the source is valid.
-
-## Literal `require` evidence
-
-Use `--source-dependencies` to request a bounded lexical scan of the selected,
-compiler-accepted source file:
+## Literal dependencies
 
 ```sh
 require-lens --lua /path/to/lua --format json --source-dependencies app.entry
 ```
 
-This opt-in operation emits report schema v2. It lists direct `require`
-call-shaped expressions whose first argument is a simple literal module name,
-with source line numbers. It handles quoted and long strings, comments and
-Lua's string-argument call form. It does not resolve those names against
-`package.path`, build a dependency graph, or execute any dependency.
+Schema v2 lists call-shaped uses of `require` in compiler-accepted source.
+The scanner accepts quoted strings, long strings and string-argument calls.
+It decodes escapes according to the interpreter: for instance, `"foo\046bar"`
+denotes `foo.bar`. It reports physical file lines for literal arguments, not
+logical line numbers assigned by LuaJIT directives. LF, CR, CRLF and LFCR count
+as one newline each, as in the [Lua lexer](https://www.lua.org/source/5.4/llex.c.html).
 
-To also resolve the direct literal names, use `--dependency-graph`:
+The scanner records at most 16 calls and examines at most 200,000 tokens.
+Literal names must be at most 255 bytes with nonempty dot-separated components
+made of ASCII letters, digits, hyphens or underscores. Computed arguments,
+unsupported names and truncation are counted separately. Source text and
+unsupported names are not returned.
 
-```sh
-require-lens --lua /path/to/lua --format json --dependency-graph app.entry
-```
+## Graphs
 
-This emits schema v3 with a bounded one-level graph. It resolves direct names
-against the same fresh-stock package state but does not inspect child source,
-recurse, invoke custom searchers, or load a module. A located candidate is not
-proof that it will load. Conditional calls, local shadowing of `require`,
-computed names, aliases, and all transitive behavior can make the graph
-incomplete. The graph always declares itself incomplete. See the
-[report schema](report-schema.md) for field and status meanings.
+- `--dependency-graph` (v3) resolves the direct literal names in the fresh
+  process without reading child source.
+- `--dependency-graph-depth 1|2|3` (v4) follows literal calls breadth-first,
+  compiling selected child source only when more depth remains. Limits: 32
+  nodes, 64 edges and eight child-source scans. A `cycle` edge closes a path
+  already found; repeated nodes do not cause repeated scans.
 
-For bounded transitive evidence, use `--dependency-graph-depth 1`, `2`, or `3`.
-This emits schema v4 and compile-checks selected child Lua source before
-scanning it. The chunks are discarded without invocation. The mode retains the
-same static limitations and applies fixed node, edge, source-scan, and depth
-budgets; custom searchers are not called.
+Neither mode invokes a searcher or module. A candidate is not proof of a
+successful load. A lexical call may be conditional, unreachable or refer to a
+local function named `require`. Aliases, calls through `_G`, generated code and
+runtime dependencies can be missed. All three modes report incomplete
+evidence; an empty graph does not establish the absence of dependencies.
 
-The scan is lexical evidence, not an AST. It can include a call that is
-conditional or whose `require` name is locally shadowed. It can miss aliases,
-calls through `_G`, parenthesized function expressions, generated code and
-runtime-computed names. `complete` is always `false`; dynamic calls, unsupported
-literal names, and result-limit truncation are reported separately. A report
-with no literal calls does not establish that the module has no dependencies.
-
-The scanner runs only after the selected source compiles successfully. When the
-source is syntax-rejected, oversized, changed, or unavailable, schema v2 marks
-the analysis `unavailable`; when no source candidate was selected, it marks it
-`not_applicable`. Schema v1 remains the default and unchanged unless an opt-in
-evidence flag is supplied. See the [report schema](report-schema.md) for all
-versions and the meaning of `located`, `blocked`, and `uncertain`.
+Default output stays at v1. See the [report schema](report-schema.md) for
+fields, scan status and graph limits.

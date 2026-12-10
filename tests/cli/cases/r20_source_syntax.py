@@ -64,6 +64,10 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
         "bom": b"\xef\xbb\xbfreturn true\n",
         "shebang": b"#!/usr/bin/env lua\nreturn true\n",
         "bom_shebang": b"\xef\xbb\xbf#!/usr/bin/env lua\nreturn true\n",
+        "hash_not_shebang": b"#not-a-shebang\nreturn true\n",
+        "line_directive": b'# 42 "generated.lua"\nreturn true\n',
+        "malformed_directive": b'# 42 "generated.lua" extra\nreturn true\n',
+        "cr_shebang": b"#!/usr/bin/env lua\rlocal = 1\r",
     }
     for label, payload in cases.items():
         tree = tmp / ("prefix-" + label)
@@ -101,18 +105,17 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
         assert candidate.stat().st_size == replacement.stat().st_size
         tool_dir = tmp / "source-race-tools"
         tool_dir.mkdir()
-        os.symlink("/usr/bin/timeout", tool_dir / "timeout")
+        os.symlink("/usr/bin/head", tool_dir / "head")
         os.symlink("/usr/bin/stat", tool_dir / "stat")
-        head = tool_dir / "head"
-        head.write_text(
+        timeout = tool_dir / "timeout"
+        timeout.write_text(
             "#!/bin/sh\n"
-            'if [ "$1" = "-c" ] && [ "$2" = "1048577" ] '
-            '&& [ -n "${RL_RACE_REPLACEMENT-}" ]; then\n'
-            '  /bin/mv -- "$RL_RACE_REPLACEMENT" "$RL_RACE_TARGET" || exit 1\n'
-            "fi\n"
-            'exec /usr/bin/head "$@"\n'
+            'case "$*" in *REQUIRE_LENS_SOURCE_SIZE=*)\n'
+            '  /bin/mv -- "$RL_RACE_REPLACEMENT" "$RL_RACE_TARGET" || exit 1;;\n'
+            "esac\n"
+            'exec /usr/bin/timeout "$@"\n'
         )
-        head.chmod(0o755)
+        timeout.chmod(0o755)
         proc = lens(
             version, "changing", lua_path=str(race_tree / "?.lua"),
             cpath=str(tmp / "empty/?.so"), cwd=tmp,

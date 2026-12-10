@@ -161,11 +161,17 @@ local function scan_child(ctx, resolution, adapter, runtime)
   return child_report.source_analysis
 end
 
-local function is_ancestor(parent, from, target)
-  local current = from
-  while current ~= nil do
-    if current == target then return true end
-    current = parent[current]
+local function reaches(outgoing, start, target)
+  local seen, pending = { [start] = true }, { start }
+  while #pending > 0 do
+    local node = table.remove(pending)
+    if node == target then return true end
+    for _, next_node in ipairs(outgoing[node] or {}) do
+      if not seen[next_node] then
+        seen[next_node] = true
+        pending[#pending + 1] = next_node
+      end
+    end
   end
   return false
 end
@@ -201,7 +207,7 @@ local function build_recursive(ctx, root_resolution, adapter, root_report, runti
 
   local ids = { [ctx.name] = 1 }
   local analyses = { [1] = root_analysis }
-  local parent = { [1] = nil }
+  local outgoing = { [1] = {} }
   local current = 1
   local stopped = false
   while current <= #graph.nodes and not stopped do
@@ -223,9 +229,10 @@ local function build_recursive(ctx, root_resolution, adapter, root_report, runti
             to = known,
             module = name,
             line = dependency.line,
-            relation = is_ancestor(parent, current, known) and "cycle" or "shared",
+            relation = reaches(outgoing, known, current) and "cycle" or "shared",
             status = graph.nodes[known].status,
           }
+          outgoing[current][#outgoing[current] + 1] = known
         elseif #graph.nodes >= NODE_LIMIT then
           graph.truncated = true
           graph.edges[#graph.edges + 1] = {
@@ -274,7 +281,8 @@ local function build_recursive(ctx, root_resolution, adapter, root_report, runti
             graph.nodes[target] = recursive_node(target, name, target_depth,
               child_resolution, child_scan_status)
             ids[name] = target
-            parent[target] = current
+            outgoing[target] = {}
+            outgoing[current][#outgoing[current] + 1] = target
             analyses[target] = child_analysis
             graph.edges[#graph.edges + 1] = {
               from = current,

@@ -16,6 +16,8 @@ import urllib.request
 import zipfile
 from unittest.mock import patch
 
+from package_content import public_files
+
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 ARCHIVE_MEMBER_LIMIT = 512
@@ -133,6 +135,8 @@ def build_lua(version, tmp):
 
 def smoke(lua, extracted, tmp):
     launcher = extracted / "bin/require-lens.py"
+    subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tests/test_supervisor_contract.py"),
+                    "--launcher", str(launcher), "--lua", str(lua)], check=True, timeout=90)
     diagnostics = extracted / "share/require-lens/diagnostics.lua"
     comparison_schema = extracted / "docs/schemas/require-lens-snapshot-comparison-v1.schema.json"
     if not comparison_schema.is_file():
@@ -151,6 +155,12 @@ def smoke(lua, extracted, tmp):
     cwd = tmp / "outside"
     for directory in (first, second, cwd):
         directory.mkdir()
+    active = subprocess.run([sys.executable, str(launcher), "--lua", str(lua),
+                             "--trace-load", "math", "--format", "json"],
+                            cwd=cwd, capture_output=True, timeout=20)
+    assert active.returncode == 0, active.stderr
+    report = json.loads(active.stdout)
+    assert report["operation"] == "trace-load" and report["outcome"] == "returned"
     diagnostic_smoke = tmp / "diagnostics-smoke.lua"
     diagnostic_smoke.write_text(
         'local api = dofile(arg[1])\n'
@@ -412,7 +422,9 @@ def smoke(lua, extracted, tmp):
     assert "bytecode header" in bytecode_finding["evidence"].lower()
     assert "remaining chunk was not validated" in bytecode_finding["evidence"]
     shutil.copyfile(lua, cwd / "native.dll")
-    code = 3 if sys.platform == "linux" else 1
+    # Linux distributions build Lua as ET_EXEC or position-independent ET_DYN.
+    info = portable.identity(lua)
+    code = 3 if sys.platform == "linux" and info and info[2] == 3 else 1
     report = scan("native", code)
     assert report["selected"]["stage"] == "c"
     if code == 1:
@@ -440,10 +452,27 @@ def smoke(lua, extracted, tmp):
     )
     if os.environ.get("RUNNER_OS") == "Windows" and os.environ.get("RUNNER_ARCH") == "X64":
         assert has_pe_tools, "Hosted Windows x64 image is missing LLVM's PE inspector"
-    has_symbols = sys.platform == "darwin" or has_pe_tools
+    has_symbols = (sys.platform == "darwin" or has_pe_tools
+                   or (sys.platform == "linux" and Path("/usr/bin/readelf").is_file()))
     print("Native symbols:", "checked" if has_symbols else "unavailable; conservative result")
     healthy = scan("valid", 0 if has_symbols else 3)
     assert healthy["selected"]["stage"] == "c"
+    native = subprocess.run([*command, "--native-dependencies", "valid"], cwd=cwd,
+                            env=env, capture_output=True, timeout=20)
+    expected_graph = sys.platform != "linux" or has_symbols
+    assert native.returncode == (0 if expected_graph else 3), (native.stdout, native.stderr)
+    graph = json.loads(native.stdout)
+    assert graph["kind"] == "native-dependencies" and graph["model"] == "static-candidates"
+    if expected_graph:
+        assert graph["objects"][0]["state"] == "inspected"
+        assert graph["objects"][0]["format"] == {"linux": "ELF", "darwin": "Mach-O",
+                                                  "win32": "PE"}[sys.platform]
+    if expected_graph:
+        fixture_spec = importlib.util.spec_from_file_location("require_lens_native_fixture",
+            ROOT / "tests/native/test_host_chain.py")
+        fixture = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture)
+        fixture.run(lua, launcher, tmp / "native provider chain")
     if has_symbols:
         assert any(f["code"] == "C_FILE" and "luaopen_valid" in f["evidence"]
                    for f in healthy["findings"])
@@ -480,6 +509,8 @@ def smoke(lua, extracted, tmp):
                            cwd=tmp, check=True)
             compiler = ["cl.exe", "/nologo", "/LD", str(source), str(library), "/link",
                         "/OUT:" + str(abi)]
+        elif sys.platform == "linux":
+            compiler = ["cc", "-shared", "-fPIC", str(source), "-o", str(abi)]
         else:
             compiler = ["cc", "-bundle", "-undefined", "dynamic_lookup", str(source),
                         "-o", str(abi)]
@@ -497,31 +528,13 @@ def pack(output, bundle=None):
     name = f"require-lens-{version}"
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{name}-portable.zip"
-    files = {
-        "bin/require-lens.py": ROOT / "bin/require-lens.py",
-        "share/require-lens/require-lens.lua": bundle or ROOT / "build/require-lens.lua",
-        "share/require-lens/diagnostics.lua": ROOT / "src/diagnostics.lua",
-        "share/require-lens/compile-probe.lua": ROOT / "src/compile-probe.lua",
-        "share/require-lens/source-deps.lua": ROOT / "src/source_deps.lua",
-    }
-    examples = ROOT / "examples"
-    for path in sorted(examples.rglob("*")):
-        if path.is_symlink():
-            raise ValueError(f"symbolic link in portable package source: {path}")
-        if path.is_file():
-            files[f"examples/{path.relative_to(examples).as_posix()}"] = path
-    for filename in ("VERSION", "LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "CHANGELOG.md"):
-        files[filename] = ROOT / filename
-    docs = ROOT / "docs"
-    for path in sorted(docs.rglob("*")):
-        if path.is_file():
-            files[f"docs/{path.relative_to(docs).as_posix()}"] = path
+    files = public_files(ROOT, bundle)
     with zipfile.ZipFile(archive, "w") as out:
         for filename, path in sorted(files.items()):
             entry = zipfile.ZipInfo(f"{name}/{filename}")
-            if filename.endswith(".sh"):
-                entry.external_attr = 0o100755 << 16
-            out.writestr(entry, path.read_bytes().replace(b"\r\n", b"\n"),
+            entry.create_system = 3
+            entry.external_attr = (0o100755 if filename.endswith(".sh") else 0o100644) << 16
+            out.writestr(entry, path.read_bytes(),
                          compress_type=zipfile.ZIP_DEFLATED)
     return archive
 
@@ -546,16 +559,18 @@ def main():
     ))
     parser.add_argument("lua", nargs="?", type=Path)
     parser.add_argument("--archive-dir", type=Path)
+    parser.add_argument("--performance-output", help="write portable source-lookup timings to JSON")
+    parser.add_argument("--output-dir", type=Path, default=Path("dist"))
     args = parser.parse_args()
     if args.operation == "pack":
-        print(pack(Path("dist")))
+        print(pack(args.output_dir))
         return
     with tempfile.TemporaryDirectory(prefix="require-lens ci ") as directory:
         tmp = Path(directory)
         if args.operation == "pack-ci":
             bundle = tmp / "require-lens.lua"
             build_bundle(build_lua("5.3.6", tmp), bundle)
-            print(pack(Path("dist"), bundle))
+            print(pack(args.output_dir, bundle))
             return
         lua = args.lua.resolve() if args.lua else build_lua(args.operation, tmp)
         if args.archive_dir:
@@ -568,6 +583,9 @@ def main():
             zipped.extractall(tmp / "extracted")
         extracted, = (tmp / "extracted").iterdir()
         smoke(lua, extracted, tmp)
+        if args.performance_output:
+            from benchmark_portable import measure_portable
+            measure_portable(lua, extracted, tmp / "bench", Path(args.performance_output))
 
 
 if __name__ == "__main__":

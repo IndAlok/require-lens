@@ -104,6 +104,7 @@ local function replace_all(value, needle, replacement)
 end
 
 local function parent_path(path)
+  if type_value(path) ~= "string" then return nil end
   local slash = 0
   for index = 1, #path do
     local byte = path:sub(index, index)
@@ -431,22 +432,39 @@ function M.redact(report, context)
     return redact_sensitive_values(value)
   end
 
+  local function redact_narrative(value)
+    return (value:gsub("[A-Za-z0-9_.%-]+", function(token)
+      local last = #token
+      while last > 0 and token:byte(last) == 46 do last = last - 1 end
+      local word = token:sub(1, last)
+      local replacement = module_replacements[word]
+      if not replacement and (word:sub(1, 8) == "luaopen_" or word:sub(1, 10) == "luaJIT_BC_") then
+        replacement = "<redacted-symbol>"
+      end
+      if replacement then return replacement .. token:sub(last + 1) end
+    end))
+  end
+
   local copies, copied = {}, 0
-  local function clone(value, depth, field)
+  local function clone(value, depth, field, narrative)
     copied = copied + 1
     if copied > REDACTION_MAX_NODES or depth > 32 then return nil, false end
     if type_value(value) == "string" then
       if field == "module" and module_replacements[value] ~= nil then
         return module_replacements[value], true
       end
-      return redact_string(value), true
+      local clean = redact_string(value)
+      if narrative and raw_next(module_replacements) then clean = redact_narrative(clean) end
+      return clean, true
     end
     if type_value(value) ~= "table" then return value, true end
     if copies[value] ~= nil then return copies[value], true end
     local result, clean_keys = {}, {}
     copies[value] = result
     for key, child in raw_next, value do
-      local clean, ok = clone(child, depth + 1, key)
+      local text = narrative or key == "evidence" or key == "action" or key == "limits"
+        or key == "limitations"
+      local clean, ok = clone(child, depth + 1, key, text)
       if not ok then return nil, false end
       local clean_key = type_value(key) == "string" and redact_string(key) or key
       if clean_keys[clean_key] then return nil, false end

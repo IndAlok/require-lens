@@ -357,15 +357,15 @@ T.test("U59 embedded ELF dependency candidates preserve uncertainty", function()
 end)
 
 T.test("U10 platform parsers", function()
-  local kind, size = platform._parse_stat_output("81ed 42\n")
+  local kind, size = platform._parse_stat_output("81ed|42|id\n")
   eq(kind, "regular"); eq(size, 42)
   local identity
   kind, size, identity = platform._parse_stat_output(
     "81ed|42|1:2:2026-12-09 10:11:12.123456789 +0000:2026-12-09 10:11:12.123456789 +0000\n")
   eq(kind, "regular"); eq(size, 42)
   assert(identity:find("1:2:", 1, true))
-  eq(platform._parse_stat_output("11b6 0\n"), "fifo")
-  eq(platform._parse_stat_output("c1b6 0\n"), "socket")
+  eq(platform._parse_stat_output("11b6|0|id\n"), "fifo")
+  eq(platform._parse_stat_output("c1b6|0|id\n"), "socket")
   eq(platform._parse_stat_output("nonsense"), nil)
   eq(platform._stat_error_kind("stat: cannot statx '/x': No such file or directory\n"),
     "absent")
@@ -631,11 +631,88 @@ T.test("U22 native inspection commands are time bounded", function()
   local adapter = platform.new({ timeout_path = "/usr/bin/timeout", timeout_seconds = 1 })
   local result = adapter:_run(
     "LC_ALL=C /bin/sh -c 'trap \"\" TERM; exec /bin/sleep 5'", 65536)
-  eq(result.timed_out, true)
+  assert(result.timed_out or result.status == 137)
   eq(result.ok, false)
   result = adapter:_run("LC_ALL=C printf 'ok'", 65536)
   eq(result.output, "ok")
   eq(result.timed_out, nil)
+end)
+
+T.test("a killed inspection is not a confirmed timeout", function()
+  local status = 124
+  local adapter = platform.new({
+    timeout_path = "/usr/bin/timeout",
+    popen = function()
+      return {
+        read = function() return "\0" .. tostring(status) end,
+        close = function() return true, "exit", 0 end,
+      }
+    end,
+  })
+  eq(adapter:_run("stat", 64).timed_out, true)
+  status = 137
+  local killed = adapter:_run("stat", 64)
+  eq(killed.ok, false)
+  eq(killed.status, 137)
+  eq(killed.timed_out, nil)
+  adapter.probed, adapter.stat_path = true, "/usr/bin/stat"
+  local file = adapter:classify("fixture.lua")
+  eq(file.kind, "uninspected")
+  eq(file.blocks, true)
+  assert(file.limit:find("137", 1, true))
+  local symbols = adapter:readelf_dynsyms("fixture.so")
+  assert(symbols.tool_error.message:find("137", 1, true))
+end)
+
+T.test("binary output and process status are independent", function()
+  local adapter = platform.new({ timeout_path = "/usr/bin/timeout" })
+  local result = adapter:_run("printf 'timeout: sending signal'", 23)
+  eq(result.ok, true)
+  eq(result.output, "timeout: sending signal")
+  result = adapter:_run("printf '123456'", 5)
+  eq(result.truncated, true)
+  result = adapter:_run("printf '12345'", 5)
+  eq(result.output, "12345")
+  result = adapter:_run("printf 'x'; exit 7", 1)
+  eq(result.status, 7)
+  eq(result.ok, false)
+end)
+
+T.test("tool discovery is lazy and caches unavailable tools", function()
+  local adapter = platform.new({ tool_dirs = { "/tools" } })
+  local seen = {}
+  function adapter:_probe_one(name)
+    seen[name] = (seen[name] or 0) + 1
+    if name == "readelf" or name == "head" then return nil end
+    return "/tools/" .. name
+  end
+  assert(adapter:probe_tools())
+  eq(seen.readelf, nil)
+  eq(seen.head, nil)
+  eq(adapter:readelf_dynamic("fixture").tool_error.tool, "readelf")
+  eq(adapter:readelf_dynsyms("fixture").tool_error.tool, "readelf")
+  eq(seen.readelf, 1)
+  eq(adapter:read_prefix("fixture", 2), nil)
+  eq(adapter:read_prefix("fixture", 3), nil)
+  eq(seen.head, 1)
+  eq(table.concat(platform.split_tool_path(".:/usr/bin::relative"), ":"), "/usr/bin")
+  eq(#platform.split_tool_path(".:relative"), 0)
+end)
+
+T.test("executable identity compares both device and inode without numeric coercion", function()
+  local adapter = platform.new()
+  adapter.probed, adapter.stat_path = true, "/usr/bin/stat"
+  function adapter:self_pid() return "123" end
+  local output = "2 9007199254740993\n2 9007199254740993\n"
+  function adapter:_run(command)
+    assert(command:find("-- '/requested interpreter' /proc/123/exe", 1, true))
+    return { ok = true, output = output }
+  end
+  eq(adapter:matches_executable("/requested interpreter"), true)
+  output = "2 9007199254740993\n2 9007199254740992\n"
+  eq(adapter:matches_executable("/requested interpreter"), false)
+  output = "2 9007199254740993\n"
+  eq(adapter:matches_executable("/requested interpreter"), nil)
 end)
 
 T.test("U25 candidate headers use bounded external reads", function()
@@ -645,7 +722,7 @@ T.test("U25 candidate headers use bounded external reads", function()
     popen = function(command)
       command_seen = command
       return {
-        read = function(_, limit) return header:sub(1, limit) end,
+        read = function(_, limit) return (header .. "\000000"):sub(1, limit) end,
         close = function() return true, "exit", 0 end,
       }
     end,
@@ -662,7 +739,7 @@ T.test("U25 candidate headers use bounded external reads", function()
 
   adapter.io_popen = function(command)
     return {
-      read = function() return string.rep("x", 21) end,
+      read = function() return string.rep("x", 21) .. "\000000" end,
       close = function() return true, "exit", 0 end,
     }
   end
@@ -720,18 +797,18 @@ T.test("U30 PUC bytecode headers match only their own runtime profile", function
   local lua52 = header(2)
   local lua52_runtime = { family = "PUC Lua", minor = 2, version = "Lua 5.2",
     bytecode_reference = lua52 }
-  eq(bytecode.inspect("\239\187\191" .. lua52, #lua52 + 3, lua52_runtime).kind,
+  eq(bytecode.inspect("\239\187\191" .. lua52 .. "body", #lua52 + 7, lua52_runtime).kind,
     "compatible")
   local lua51 = header(1)
-  eq(bytecode.inspect("#!/usr/bin/lua\n" .. lua51, #lua51 + 15,
+  eq(bytecode.inspect("#!/usr/bin/lua\n" .. lua51 .. "body", #lua51 + 19,
     { family = "PUC Lua", minor = 1, version = "Lua 5.1",
       bytecode_reference = lua51 }).kind, "compatible")
   eq(bytecode.inspect("\239\187\191" .. lua51, #lua51 + 3,
     { family = "PUC Lua", minor = 1, version = "Lua 5.1",
       bytecode_reference = lua51 }).kind, "source")
-  eq(bytecode.inspect("#!/usr/bin/lua\n" .. "\27LJ\2\10", 16,
+  eq(bytecode.inspect("#!/usr/bin/lua\n" .. "\27LJ\2\10", 20,
     { family = "LuaJIT", bytecode_reference = "\27LJ\2\8", ffi_available = true }).kind,
-    "source")
+    "incompatible")
   eq(bytecode.inspect("#" .. string.rep("x", 63), 100, lua52_runtime).kind,
     "unavailable")
 end)
@@ -749,7 +826,7 @@ T.test("U31 LuaJIT bytecode checks version flags and bounded fields", function()
     "compatible")
   eq(bytecode.inspect(chunk(0, "candidate"), #chunk(0, "candidate"), runtime).kind,
     "incompatible")
-  eq(bytecode.inspect(chunk(32), 7, runtime).kind, "incompatible")
+  eq(bytecode.inspect(chunk(32), #chunk(32), runtime).kind, "incompatible")
   eq(bytecode.inspect("\27LJ\3\8", 5, runtime).kind, "incompatible")
   eq(bytecode.inspect("\27LJ\2\128\128\128\128\128", 9, runtime).kind,
     "unavailable")
@@ -757,7 +834,7 @@ T.test("U31 LuaJIT bytecode checks version flags and bounded fields", function()
     "unavailable")
   eq(bytecode.inspect(chunk(12, "ffi"), #chunk(12, "ffi"),
     { family = "LuaJIT", bytecode_reference = chunk(8), ffi_available = false }).kind,
-    "incompatible")
+    "unavailable")
   eq(bytecode.inspect(chunk(12, "ffi"), #chunk(12, "ffi"),
     { family = "LuaJIT", bytecode_reference = chunk(8), ffi_available = nil }).kind,
     "unavailable")
@@ -812,7 +889,7 @@ T.test("U33 bytecode prefix reads stay within the fixed budget", function()
   local adapter = platform.new({ popen = function(command)
     captured = command
     return {
-      read = function(_, limit) return string.rep("x", math.min(limit, 64)) end,
+      read = function(_, limit) return (string.rep("x", 64) .. "\000000"):sub(1, limit) end,
       close = function() return true, "exit", 0 end,
     }
   end, open = function() opens = opens + 1; error("candidate opened in-process") end })
@@ -840,7 +917,7 @@ T.test("U38 source compile responses are bounded and normalized", function()
   eq(dependencies.analysis.unsupported_literals, 1)
   eq(dependencies.analysis.truncated, false)
   eq(source.parse_output("OK-DEPS-ERROR\n").analysis.status, "unavailable")
-  eq(source.parse_output("OK-DEPS invalid\n").analysis.status, "unavailable")
+  eq(source.parse_output("OK-DEPS invalid\n").kind, "unavailable")
   local syntax = source.parse_output("SYNTAX 23\n")
   eq(syntax.kind, "syntax_error")
   eq(syntax.line, 23)
@@ -1011,6 +1088,8 @@ T.test("U46 source dependency scanner skips function declarations named require"
   eq(actual_call.dynamic_calls, 1)
 end)
 
+assert(loadfile(arg[1] .. "/tests/unit/runtime_differential.lua"))()(T, eq)
+assert(loadfile(arg[1] .. "/tests/unit/native_graph_tests.lua"))()(T, eq)
 assert(loadfile(arg[1] .. "/tests/unit/diagnostics_tests.lua"))()(T, eq)
 
 local failures = 0

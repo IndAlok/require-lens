@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import signal
 import subprocess
 import tempfile
+import zipfile
 from pathlib import Path
 
 
@@ -130,7 +132,78 @@ def run_case(
     )
     if output != expected:
         raise AssertionError("unexpected fixture output:\n" + output)
-    return output.rstrip("\n").splitlines()
+    launcher = Path(os.environ.get("REQUIRE_LENS_TEST_LAUNCHER") or repo / "bin/require-lens")
+    if not launcher.is_absolute():
+        raise AssertionError("REQUIRE_LENS_TEST_LAUNCHER must be an absolute path")
+    bootstrap = root / ("startup-" + mode + ".lua")
+    bootstrap.write_text(
+        'require("luarocks.loader")\n'
+        'package.preload.tree_check = function() '
+        'assert(require("rl_conflict") == "%s"); return true end\n'
+        'package.preload.tree_error = function() error("private loader failure") end\n' % expected_value,
+        encoding="utf-8")
+    command = [str(launcher), "--lua", str(lua), "--trace-load", "--format", "json",
+               "--startup", str(bootstrap)]
+    report = json.loads(run(command + ["tree_check"], cwd=root, env=env, timeout=12))
+    if (report["outcome"] != "returned" or report["first_return_type"] != "boolean"
+            or report["truncated"] or not any(event["kind"] == "loader-finish"
+                and event.get("module") == MODULE for event in report["events"])):
+        raise AssertionError("CLI did not observe the expected LuaRocks tree")
+    private = json.loads(run(command + ["--redact", "tree_check"], cwd=root, env=env))
+    if MODULE in json.dumps(private) or private["changed_slots"] != 0:
+        raise AssertionError("CLI did not anonymize the load or restore the searcher")
+    failed = subprocess.run(command + ["--redact", "tree_error"], cwd=root, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+    if failed.returncode != 1 or failed.stderr or b"private loader failure" in failed.stdout:
+        raise AssertionError("CLI did not preserve a private require error")
+    failure = json.loads(failed.stdout)
+    if failure["outcome"] != "raised" or failure["error_type"] != "string":
+        raise AssertionError("CLI did not classify the require error")
+    bootstrap.write_text('local loader = require("luarocks.loader"); '
+                         'package.loaded["luarocks.loader"] = {luarocks_loader=loader.luarocks_loader}\n'
+                         'package.preload.tree_check = function() '
+                         'assert(io.open("unexpected-loader-call","w")):close() end\n',
+                         encoding="utf-8")
+    denied = subprocess.run(command + ["tree_check"], cwd=root, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+    if (denied.returncode != 2 or denied.stdout or b"LuaRocks searcher identity" not in denied.stderr
+            or (root / "unexpected-loader-call").exists()):
+        raise AssertionError("CLI did not refuse a mismatched LuaRocks loader record")
+    return output.rstrip("\n").splitlines() + ["supervised CLI: correct tree; identity check enforced"]
+
+
+def check_project_rock(lua: Path, luarocks: Path, repo: Path, root: Path,
+                       env: dict[str, str]) -> None:
+    tree = root / "project tree"
+    tool = [str(luarocks), "--no-project", "--lua-version=5.4", "--tree=" + str(tree)]
+    version = (repo / "VERSION").read_text().strip() + "-1"
+    spec = str(repo / f"require-lens-{version}.rockspec")
+    binary = root / f"require-lens-{version}.all.rock"
+    run([*tool, "lint", spec], cwd=root, env=env)
+    run([*tool, "make", spec], cwd=repo, env=env)
+    modules = tree / "share/lua/5.4"
+    script = (
+        'local rl = require("require_lens"); assert(rl.API_VERSION == 1); '
+        'assert(rl.snapshot_json()); '
+        'for _,name in ipairs({"fennel_cache","luarocks_loader","neovim","openresty"}) do '
+        'assert(rl.register_adapter(require("require_lens.adapters." .. name))) end; '
+        'assert(#rl.adapters() == 4)'
+    )
+    check_env = {**env, "LUA_PATH": str(modules / "?.lua"), "LUA_CPATH": ""}
+    run([str(lua), "-e", script], cwd=root, env=check_env)
+    run([*tool, "pack", "require-lens", version], cwd=root, env=env)
+    with zipfile.ZipFile(binary) as packed:
+        if packed.read("rock-doc/LICENSE") != (repo / "LICENSE").read_bytes():
+            raise AssertionError("the packaged license differs from the project license")
+        if {name for name in packed.namelist() if name.endswith((".md", "LICENSE"))} != {
+                "rock-doc/LICENSE"}:
+            raise AssertionError("unexpected documentation in the binary rock")
+    run([*tool, "remove", "require-lens", version], cwd=root, env=env)
+    if any(modules.rglob("*.lua")):
+        raise AssertionError("LuaRocks left modules in the isolated tree")
+    run([*tool, "install", str(binary)], cwd=root, env=env)
+    run([str(lua), "-e", script], cwd=root, env=check_env)
+    print("LuaRocks project rock: lint, make, load, pack, remove and reinstall: PASS")
 
 
 def integration(lua: Path, luarocks: Path, share: Path, repo: Path) -> None:
@@ -165,6 +238,7 @@ def integration(lua: Path, luarocks: Path, share: Path, repo: Path) -> None:
             "LUAROCKS_CONFIG": str(root / "config-old-first.lua"),
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         }
+        check_project_rock(lua, luarocks, repo, root, base_env)
         for tree, source, rockspec in (
             (old_tree, old_source, old_rockspec),
             (new_tree, new_source, new_rockspec),

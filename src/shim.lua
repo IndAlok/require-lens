@@ -19,7 +19,8 @@ local global_table = type(_G) == "table" and _G or {}
 local jit_info = rawget(global_table, "jit")
 if type(jit_info) == "table" then
   local jit_version = rawget(jit_info, "version")
-  if type(jit_version) ~= "string" or not jit_version:match("^LuaJIT 2%.1") then
+  if _VERSION ~= "Lua 5.1" or type(jit_version) ~= "string"
+    or (jit_version ~= "LuaJIT 2.1" and not jit_version:match("^LuaJIT 2%.1[%.%-]")) then
     shim_error("unsupported JIT runtime; supported runtimes include LuaJIT 2.1")
   end
 end
@@ -38,7 +39,6 @@ end
 
 local modules = {}
 local cache = {}
-local load_function = loadstring or load
 
 local function compile_module(name, source)
   -- A chunk receives its arguments as `...`, not as a named `require`.

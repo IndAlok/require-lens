@@ -12,7 +12,8 @@ FENCE = re.compile(r"^\s*(```+|~~~+)")
 
 
 def markdown_files() -> list[Path]:
-    return [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]
+    return [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").rglob("*.md")),
+            *sorted((ROOT / ".github").rglob("*.md"))]
 
 
 def check() -> int:

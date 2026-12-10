@@ -1,0 +1,39 @@
+{
+  "bundle_sha256": "002c6f5a14ddbd71e39d9d571b45774e1765d1a77c88c4b209cd025a2f45d862",
+  "cases": {
+    "package_searchpath": {
+      "median_ms": 2.426,
+      "samples_ms": [
+        2.896,
+        2.426,
+        1.488,
+        7.89,
+        2.826,
+        1.862,
+        1.492
+      ]
+    },
+    "portable_cli": {
+      "median_ms": 106.074,
+      "samples_ms": [
+        106.074,
+        110.359,
+        114.804,
+        120.135,
+        105.844,
+        104.6,
+        101.791
+      ]
+    }
+  },
+  "host": {
+    "machine": "x86_64",
+    "python": "3.13.5",
+    "system": "Linux"
+  },
+  "launcher_sha256": "c2538ae5c6ed61fa23f44d34b16ccc4d08a0642a21140dbc449ad8528e85fe8b",
+  "measured_at_utc": "2026-12-10T16:26:52.648235+00:00",
+  "method": "One warm-up, then seven timed fresh processes in alternating order. Wall time includes bounded output capture. No RSS measurement.",
+  "runtime": "Lua 5.5.1  Copyright (C) 1994-2026 Lua.org, PUC-Rio",
+  "schema_version": 1
+}

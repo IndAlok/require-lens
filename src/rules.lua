@@ -718,10 +718,17 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
     return result
   end
 
-  if adapter.native_identity ~= nil then
-    local status, detail = adapter:native_identity(path)
+  local status, detail
+  if adapter.native_identity then status, detail = adapter:native_identity(path) end
+  if status and status ~= "elf" then
     if status == "symbols" then
       local table_name, exports, imports = detail:match("^([^|]+)|([^|]*)|([^|]*)$")
+      if not table_name then
+        result.uncertain = true
+        finding("INSPECTION_LIMIT", "likely", "Native symbol metadata was malformed.",
+          "Inspect the exports with the target platform's binary tools.", true)
+        return result
+      end
       local exported = {}
       for symbol in exports:gmatch("[^,]+") do exported[symbol] = true end
       local entry = exported[resolution.entry_point] and resolution.entry_point
@@ -739,7 +746,10 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
         result.uncertain = true
         finding("ENTRY_UNCONFIRMED", "likely",
           "The " .. prefix .. "'" .. path .. "' does not list " .. resolution.entry_point
-            .. " in its " .. table_name .. ". A dependency may supply the entry point.",
+            .. " in its " .. table_name .. "."
+            .. (table_name:sub(1, 2) == "PE" and " Windows needs a named DLL export (possibly forwarded)."
+              or " A dependency may supply the entry point.")
+            .. (resolution.bytecode_entry_point and " Embedded LuaJIT bytecode was not checked." or ""),
           "Check the native build and exported entry points for " .. ctx.version .. ".", true)
       end
       local imported = {}
@@ -848,6 +858,7 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
   local wanted = { ["lua_newuserdata"] = true, ["lua_newuserdatauv"] = true }
   for _, rule in ipairs(M.ABI_API_RULES) do wanted[rule.import] = true end
   wanted[resolution.entry_point] = true
+  if resolution.bytecode_entry_point then wanted[resolution.bytecode_entry_point] = true end
   if resolution.fallback_entry_point ~= nil then
     wanted[resolution.fallback_entry_point] = true
   end
@@ -874,13 +885,25 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
 
   local entry = elf.find_entry(parsed.rows, resolution.entry_point,
     resolution.fallback_entry_point)
+  local embedded
+  if resolution.bytecode_entry_point then
+    for _, row in ipairs(parsed.rows) do
+      if row.name == resolution.bytecode_entry_point and elf.is_defined(row)
+        and row.type == "OBJECT" and (row.bind == "GLOBAL" or row.bind == "WEAK")
+        and (row.vis == "DEFAULT" or row.vis == "PROTECTED")
+        and (row.version == nil or row.version:sub(1, 2) == "@@") then
+        embedded = row.name
+        break
+      end
+    end
+  end
   if entry.status == "ok" then
     result.entrypoint_found = true
     local note = ""
     if entry.entry == resolution.fallback_entry_point
       and resolution.fallback_entry_point ~= nil then
       note = " The primary spelling '" .. resolution.entry_point
-        .. "' is not exported as a usable public function, so stock Lua would try the "
+        .. "' is not established by this file; only if runtime lookup fails does Lua try the "
         .. "compatibility spelling '" .. resolution.fallback_entry_point .. "'."
     end
     finding("C_FILE", "observed",
@@ -889,6 +912,13 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
         .. "prove that it loads." .. note .. dynamic_note,
       "Use this path to identify the active install tree. 'located' is a static "
         .. "preflight result; no module code was run.", true)
+  elseif embedded then
+    result.uncertain = true
+    finding("C_FILE", "observed",
+      "The " .. prefix .. "'" .. path .. "' exports LuaJIT embedded bytecode data " .. embedded
+        .. ". LuaJIT can use it when C entry lookup fails. The data was not loaded or validated."
+        .. dynamic_note,
+      "If the module fails, check the bytecode producer and target LuaJIT build.", true)
   else
     result.uncertain = true
     local detail
@@ -920,6 +950,10 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
       detail = "The " .. prefix .. "'" .. path .. "' does not export " .. entry.entry
         .. " in its own dynamic symbol table. The direct C searcher stops at this candidate. The symbol may be supplied "
         .. "by a dependency at run time; this file's own table does not establish it."
+    end
+    if resolution.bytecode_entry_point then
+      detail = detail .. " No usable LuaJIT bytecode data export named "
+        .. resolution.bytecode_entry_point .. " was established either."
     end
     finding("ENTRY_UNCONFIRMED", "likely", detail .. dynamic_note,
       "Check the module's build and exported entry points for " .. ctx.version

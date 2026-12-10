@@ -216,7 +216,7 @@ for _, event in ipairs(cache.events) do
 end
 assert(last_write and type(last_write.path) == "string")
 
--- A valid cache record with invalid bytecode is discarded and recompiled.
+-- Text inside a cache record must not be passed to either Lua compiler.
 local record_file = assert(io.open(last_write.path, "rb"))
 local record = assert(record_file:read("*a"))
 assert(record_file:close())
@@ -225,9 +225,22 @@ local length_end = assert(record:find("\n", #magic + 1, true))
 local fingerprint_length = assert(tonumber(record:sub(#magic + 1, length_end - 1)))
 local bytecode_start = length_end + 1 + fingerprint_length
 assert(bytecode_start < #record)
-write_file(last_write.path, record:sub(1, bytecode_start - 1) .. "not bytecode")
+local note = "-- plain text, not a binary chunk"
+write_file(last_write.path, record:sub(1, bytecode_start - 1) .. note)
+local load_attempted = false
+local original_load, original_loadstring = load, loadstring
+local function check_load(fn)
+  return function(input, ...)
+    if input == note then load_attempted = true; return nil, "text cache body" end
+    return fn(input, ...)
+  end
+end
+load = check_load(original_load)
+if original_loadstring then loadstring = check_load(original_loadstring) end
 rawset(package.loaded, "demo.cacheable", nil)
 ok, value, trace = require_with_trace("demo.cacheable")
+load, loadstring = original_load, original_loadstring
+assert(not load_attempted)
 assert(ok, value)
 assert(value == 9)
 assert(has_event(cache.events, "cache-corrupt"))
@@ -287,5 +300,73 @@ assert(ok, value)
 assert(value == 9)
 assert(has_event(unavailable.events, "cache-write-error"))
 table.remove(searchers, cache_index)
+
+do
+  local loader = assert(cache.searcher("demo.baseline"))
+  local source = work .. "/source/demo/baseline.fnl"
+  local original_open, reads, closed = io.open, 0, false
+  io.open = function(path, mode)
+    if path ~= source or mode ~= "rb" then return original_open(path, mode) end
+    return {
+      read = function()
+        reads = reads + 1
+        if reads == 1 then return "42" end
+        return nil, "test read error"
+      end,
+      close = function() closed = true; return true end,
+    }
+  end
+  local loaded, err = pcall(loader)
+  io.open = original_open
+  assert(not loaded and tostring(err):find("test read error", 1, true) and closed)
+end
+
+do
+  local limited = factory.new({
+    fennel = fennel, path = source_path, cache_dir = work .. "/cache",
+    cache_context = "bounded-history", event_limit = 2, history_limit = 1,
+  })
+  assert(assert(limited.searcher("demo.baseline"))() == "upstream-fennel")
+  assert(assert(limited.searcher("demo.race"))() == 42)
+  assert(limited.history_truncated and limited.events_truncated and limited.events_dropped > 0)
+  assert(#limited.events == 2 and not limited.previous_fingerprints["demo.baseline"])
+  assert(limited.previous_fingerprints["demo.race"])
+  assert(assert(limited.searcher("demo.baseline"))() == "upstream-fennel")
+  assert(limited.events[#limited.events].kind == "cache-hit")
+
+  for _, label in ipairs({ "first", "second" }) do
+    write_file(work .. "/source/demo/" .. label .. "_macro.fnl", "{:seven (fn [] 7)}")
+    write_file(work .. "/source/demo/" .. label .. ".fnl",
+      "(import-macros {: seven} :demo." .. label .. "_macro)\n(seven)")
+  end
+  local dependencies = {}
+  for _, label in ipairs({ "first", "second" }) do
+    dependencies["demo." .. label] = {{ macro_module = "demo." .. label .. "_macro",
+      path = work .. "/source/demo/" .. label .. "_macro.fnl" }}
+  end
+  local macros = factory.new({
+    fennel = fennel, path = source_path, cache_dir = work .. "/cache",
+    tracked_dependencies = dependencies, history_limit = 1, cache_context = "macro-history",
+  })
+  assert(assert(macros.searcher("demo.first"))() == 7)
+  assert(assert(macros.searcher("demo.second"))() == 7)
+  assert(macros.history_truncated and not macros.known_macro_modules["demo.first_macro"])
+  assert(macros.known_macro_modules["demo.second_macro"])
+  local writes = count_event(macros.events, "cache-write")
+  assert(assert(macros.searcher("demo.first"))() == 7)
+  assert(has_event(macros.events, "cache-bypass") and not has_event(macros.events, "cache-hit"))
+  assert(writes == 2 and count_event(macros.events, "cache-write") == writes)
+
+  local tiny = factory.new({
+    fennel = fennel, path = source_path, cache_dir = work .. "/cache",
+    tracked_dependencies = dependencies, history_bytes = 1, event_limit = 0,
+    cache_context = "macro-byte-budget",
+  })
+  rawset(fennel.macroLoaded, "demo.first_macro", nil)
+  assert(assert(tiny.searcher("demo.first"))() == 7)
+  assert(tiny.history_truncated and next(tiny.known_macro_modules) == nil)
+  assert(next(tiny.previous_fingerprints) == nil)
+  assert(#tiny.events == 0 and tiny.events_truncated and tiny.events_dropped > 0)
+end
 
 io.write("fennel integration: PASS ", _VERSION, " / ", tostring(fennel.version), "\n")

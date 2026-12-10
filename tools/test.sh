@@ -23,6 +23,13 @@ done
 [[ -f build/require-lens.lua ]] || tools/bundle.sh >/dev/null
 printf '== portable archive extraction tests ==\n'
 python3 tests/test_portable_ci.py >/dev/null
+printf '== supervised CLI modes ==\n'
+python3 tests/test_observed_cli.py --lua .deps/lua-5.4.8/bin/lua
+printf '== built launchers ==\n'
+lua54="$repo/.deps/lua-5.4.8/bin/lua"
+build/bin/require-lens --lua "$lua54" --format json math >/dev/null
+build/bin/require-lens --lua "$lua54" --trace-load math --format json >/dev/null
+python3 build/bin/require-lens.py --lua "$lua54" --doctor --format json >/dev/null
 printf '== benchmark harness tests ==\n'
 python3 tests/test_benchmark.py >/dev/null
 check_dir=$(mktemp -d)
@@ -48,6 +55,7 @@ for version in 5.1.5 5.2.4 5.3.6 5.4.8 5.4.8-int32 5.5.1 luajit-2.1; do
   for property in tests/pbt/prop*.lua; do
     "$lua" tests/pbt/run-pbt.lua "$repo" "$property" >/dev/null
   done
+  "$lua" tests/fuzz/source_coverage.lua 200
   printf '== fast CLI tests under Lua %s ==\n' "$version"
   python3 tests/cli/run_acceptance.py --version "$version" --suite fast \
     --out build/test-results >/dev/null

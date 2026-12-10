@@ -1,5 +1,8 @@
+import subprocess
+import sys
 from pathlib import Path
-from rl_harness import build_c_module, findings, lens, oracle, parse_json_report, states_by_path
+from rl_harness import (REPO, base_env, build_c_module, findings, lens, lua_bin, oracle,
+                        parse_json_report, states_by_path)
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "c"
 
@@ -89,3 +92,58 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     entry = findings(report)["ENTRY_UNCONFIRMED"]
     assert "does not export" in entry["evidence"]
     subcases.append({"id": "R08.d", "status": "pass", "detail": "hidden match"})
+
+    if version == "luajit-2.1":
+        interpreter = lua_bin(version)
+        compiler_env = base_env()
+        compiler_env["LUA_PATH"] = str(interpreter.parent.parent / "share/luajit-2.1/?.lua")
+        source = tmp / "embedded.lua"
+        source.write_text('return "embedded result"\n')
+        obj = tmp / "embedded.o"
+        lib = tmp / "embedded.so"
+        subprocess.run([interpreter, "-b", "-n", "embedded.part", source, obj],
+                       env=compiler_env, check=True, timeout=15)
+        subprocess.run(["cc", "-shared", obj, "-o", lib],
+                       env=compiler_env, check=True, timeout=15)
+        cpath = str(tmp / "?.so")
+        actual = oracle(version, 'print(require("embedded.part"))', cwd=tmp,
+                        env_extra={"LUA_PATH": empty_path, "LUA_CPATH": cpath})
+        assert actual.returncode == 0 and actual.stdout.strip() == b"embedded result"
+        proc = lens(version, "embedded.part", lua_path=empty_path, cpath=cpath, cwd=tmp)
+        report = parse_json_report(proc)
+        assert proc.returncode == 3 and report["outcome"] == "uncertain"
+        assert "luaJIT_BC_embedded_part" in findings(report)["C_FILE"]["evidence"]
+        assert states_by_path(report)[str(lib)] == "entrypoint_unconfirmed"
+        global_module = oracle(
+            version, 'assert(package.loadlib(os.getenv("FIXTURE_SO"), "*")); '
+            'assert(package.preload["embedded.part"] == nil); print(require("embedded.part"))',
+            cwd=tmp, env_extra={"LUA_PATH": empty_path, "LUA_CPATH": empty_path,
+                                "FIXTURE_SO": str(lib)})
+        assert global_module.returncode == 0 and global_module.stdout.strip() == b"embedded result"
+        assert any("process-global" in note for note in report["limits"])
+        for portable in (False, True):
+            for version_id, options in (
+                (1, []), (2, ["--source-dependencies"]), (3, ["--dependency-graph"]),
+                (4, ["--dependency-graph-depth", "2"]),
+            ):
+                if portable:
+                    private = subprocess.run(
+                        [sys.executable, REPO / "bin/require-lens.py", "--lua", interpreter,
+                         "--format", "json", "--redact", *options, "embedded.part"],
+                        cwd=tmp, env={**base_env(), "LUA_PATH": empty_path, "LUA_CPATH": cpath},
+                        capture_output=True, timeout=15)
+                else:
+                    private = lens(version, "embedded.part", lua_path=empty_path, cpath=cpath,
+                                   cwd=tmp, extra_args=["--redact", *options])
+                result = parse_json_report(private)
+                assert result["schema_version"] == version_id
+                if version_id == 1:
+                    assert result["module"] == "embedded.part"
+                else:
+                    assert result["module"].startswith("__rl_redacted_module_")
+                    assert b"embedded.part" not in private.stdout
+                    assert b"embedded_part" not in private.stdout
+        subcases.append({"id": "R08.jit-redaction", "status": "pass",
+                         "detail": "v1-v4 module redaction on both launchers"})
+        subcases.append({"id": "R08.jit-bytecode", "status": "pass",
+                         "detail": "LuaJIT loads a root library with only an embedded bytecode export"})

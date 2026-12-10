@@ -4,6 +4,7 @@ import importlib.util
 import os
 import random
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tarfile
@@ -14,6 +15,7 @@ from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
 spec = importlib.util.spec_from_file_location("portable_ci", ROOT / "tools/portable-ci.py")
 portable_ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(portable_ci)
@@ -100,46 +102,134 @@ class SourceArchiveTests(unittest.TestCase):
 
 
 class PortablePackageTests(unittest.TestCase):
-    def test_nested_schema_is_in_portable_archive(self):
+    def test_unlisted_files_stay_out_of_both_archives(self):
+        import package_content
         with tempfile.TemporaryDirectory() as temporary:
-            bundle = Path(temporary) / "require-lens.lua"
-            bundle.write_text("return {}\n", encoding="utf-8")
-            archive = portable_ci.pack(
-                Path(temporary), bundle)
+            base = Path(temporary)
+            root = base / "checkout"
+            for name in (*package_content.DOCUMENTS, "VERSION", "bin/require-lens.py", "bin/windows_job.py",
+                         "bin/require-lens", "tools/release-Makefile", "tools/install.sh",
+                         "tools/install.py", "tools/package_content.py", "build/require-lens.lua",
+                         *package_content.HELPERS.values(),
+                         "docs/public.md", "docs/local-notes.md", "examples/local-result.log"):
+                source = root / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(b"1.0.0\n")
+            (root / "tools/package-content.txt").write_text("docs/public.md\n")
+            stage = base / "stage"
+            package_content.stage(root, stage)
+            self.assertTrue((stage / "docs/public.md").is_file())
+            self.assertFalse((stage / "docs/local-notes.md").exists())
+            self.assertFalse((stage / "examples/local-result.log").exists())
+            with patch.object(portable_ci, "ROOT", root):
+                with zipfile.ZipFile(portable_ci.pack(base)) as package:
+                    names = package.namelist()
+                    self.assertIn("require-lens-1.0.0/docs/public.md", names)
+                    self.assertFalse(any("local-" in name for name in names))
+
+    def test_public_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = root / "require-lens.lua"
+            bundle.write_bytes(b"return {}\r\n")
+            archive = portable_ci.pack(root, bundle)
+            original = archive.read_bytes()
+            self.assertEqual(portable_ci.pack(root, bundle).read_bytes(), original)
+            prefix = "require-lens-" + (ROOT / "VERSION").read_text().strip() + "/"
             with zipfile.ZipFile(archive) as package:
-                names = set(package.namelist())
-                root = "require-lens-" + (ROOT / "VERSION").read_text().strip()
-                schema = root + "/docs/schemas/require-lens-report-v1.schema.json"
-                schema_v2 = root + "/docs/schemas/require-lens-report-v2.schema.json"
-                schema_v3 = root + "/docs/schemas/require-lens-report-v3.schema.json"
-                schema_v4 = root + "/docs/schemas/require-lens-report-v4.schema.json"
-                snapshot_schema = root + "/docs/schemas/require-lens-snapshot-v1.schema.json"
-                snapshot_schema_v2 = root + "/docs/schemas/require-lens-snapshot-v2.schema.json"
-                comparison_schema = (root + "/docs/schemas/"
-                                     "require-lens-snapshot-comparison-v1.schema.json")
-                readme = root + "/docs/report-schema.md"
-                adapter = root + "/examples/adapters/fennel_cache.lua"
-                luarocks_adapter = root + "/examples/adapters/luarocks_loader.lua"
-                neovim_adapter = root + "/examples/adapters/neovim.lua"
-                openresty_adapter = root + "/examples/adapters/openresty.lua"
-                compiler = root + "/share/require-lens/compile-probe.lua"
-                source_deps = root + "/share/require-lens/source-deps.lua"
-                self.assertIn(schema, names)
-                self.assertIn(schema_v2, names)
-                self.assertIn(schema_v3, names)
-                self.assertIn(schema_v4, names)
-                self.assertIn(snapshot_schema, names)
-                self.assertIn(snapshot_schema_v2, names)
-                self.assertIn(comparison_schema, names)
-                self.assertIn(readme, names)
-                self.assertIn(adapter, names)
-                self.assertIn(luarocks_adapter, names)
-                self.assertIn(neovim_adapter, names)
-                self.assertIn(openresty_adapter, names)
-                self.assertIn(compiler, names)
-                self.assertIn(source_deps, names)
-                self.assertIn(b"schemas/require-lens-report-v1.schema.json",
-                              package.read(readme))
+                names = [name[len(prefix):] for name in package.namelist()]
+                self.assertEqual(names, sorted(set(names)))
+                inventory = (ROOT / "tools/package-content.txt").read_text().splitlines()
+                self.assertEqual({name for name in names if
+                                  name.startswith(("examples/", "docs/"))}, set(inventory))
+                self.assertTrue({"share/require-lens/observed.lua", "share/require-lens/luarocks-loader.lua",
+                                 "bin/require-lens.py", "bin/windows_job.py",
+                                 "docs/schemas/require-lens-report-v1.schema.json",
+                                 "docs/schemas/require-lens-batch-v1.schema.json",
+                                 "docs/schemas/require-lens-observation-v1.schema.json",
+                                 "docs/schemas/require-lens-native-dependencies-v1.schema.json",
+                                 "docs/schemas/require-lens-native-dependencies-v2.schema.json"}
+                                .issubset(names))
+                self.assertEqual(package.read(prefix + "share/require-lens/require-lens.lua"),
+                                 bundle.read_bytes())
+                self.assertEqual(package.read(prefix + "docs/report-schema.md"),
+                                 (ROOT / "docs/report-schema.md").read_bytes())
+
+
+class NativeDeclarationTests(unittest.TestCase):
+    def inspect(self, data, target, metadata=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / "binary"
+            candidate.write_bytes(data)
+            return portable_launcher.dependency_declarations(candidate, target, metadata)
+
+    def test_macho_load_commands(self):
+        cpu = 0x100000c
+        commands = bytearray()
+        entries = [(0x8000001c, b"@loader_path/lib"), (0x80000018, b"@rpath/helper.dylib"),
+                   (0x8000001f, b"@executable_path/more.dylib")]
+        for kind, name in entries:
+            offset = 12 if kind == 0x8000001c else 24
+            length = (offset + len(name) + 8) & ~7
+            commands += (struct.pack("<III", kind, length, offset) + bytes(offset - 12)
+                         + name + bytes(length - offset - len(name)))
+        header = struct.pack("<IIIIIIII", 0xfeedfacf, cpu, 0, 8, 3, len(commands), 0, 0)
+        self.assertEqual(self.inspect(header + commands, ("Mach-O", cpu, None)),
+                         ("Mach-O", [("rpath", entries[0][1]), ("weak_load", entries[1][1]),
+                                      ("reexport", entries[2][1])]))
+        self.assertIsNone(self.inspect(header + commands[:-1], ("Mach-O", cpu, None)))
+        self.assertIsNone(self.inspect(header + commands, ("Mach-O", 0x1000007, None)))
+
+    def test_macho_install_name_and_build_target(self):
+        cpu = 0x100000c
+        name = b"@rpath/middle.dylib\0"
+        size = (24 + len(name) + 7) & ~7
+        identity = struct.pack("<6I", 0xd, size, 24, 0, 0, 0) + name + bytes(size - 24 - len(name))
+        target = struct.pack("<6I", 0x32, 24, 1, 0xb0100, 0xd0201, 0)
+        older = struct.pack("<4I", 0x24, 16, 0xa0d00, 0xa0f00)
+        for cmd, expected in ((target, b"1:11.1.0:13.2.1"), (older, b"1:10.13.0:10.15.0")):
+            cmds = identity + cmd
+            header = struct.pack("<8I", 0xfeedfacf, cpu, 0, 6, 2, len(cmds), 0, 0)
+            self.assertEqual(self.inspect(header + cmds, ("Mach-O", cpu, None), True),
+                             ("Mach-O", [("install_name", name[:-1]), ("build", expected)]))
+        invalid_tools = struct.pack("<6I", 0x32, 24, 1, 0xb0100, 0xd0201, 3)
+        header = struct.pack("<8I", 0xfeedfacf, cpu, 0, 6, 1, 24, 0, 0)
+        self.assertIsNone(self.inspect(header + invalid_tools, ("Mach-O", cpu, None), True))
+
+    def test_pe_imports_and_delay_imports(self):
+        for magic, machine, optional_size, start in ((0x10b, 0x14c, 224, 96),
+                                                     (0x20b, 0x8664, 240, 112)):
+            data = bytearray(1024)
+            data[:2] = b"MZ"; struct.pack_into("<I", data, 60, 64)
+            data[64:68] = b"PE\0\0"
+            struct.pack_into("<HH", data, 68, machine, 1)
+            struct.pack_into("<HH", data, 84, optional_size, 0x2000)
+            struct.pack_into("<H", data, 88, magic)
+            struct.pack_into("<I", data, 88 + start - 4, 16)
+            struct.pack_into("<II", data, 88 + start + 8, 0x1000, 40)
+            struct.pack_into("<II", data, 88 + start + 13 * 8, 0x1040, 64)
+            struct.pack_into("<IIII", data, 88 + optional_size + 8, 512, 0x1000, 512, 512)
+            struct.pack_into("<I", data, 512 + 12, 0x1100)
+            struct.pack_into("<II", data, 576, 1, 0x1120)
+            data[768:777] = b"first.dll"
+            data[800:809] = b"later.dll"
+            self.assertEqual(self.inspect(data, ("PE", machine, None)),
+                             ("PE", [("import", b"first.dll"), ("delay_import", b"later.dll")]))
+            struct.pack_into("<II", data, 88 + start, 0x1160, 0x90)
+            struct.pack_into("<5I", data, 864 + 20, 1, 1, 0x1190, 0x1194, 0x1198)
+            struct.pack_into("<IIH", data, 912, 0x11c0, 0x11a0, 0)
+            data[928:942] = b"luaopen_alias\0"
+            data[960:972] = b"provider.#9\0"
+            expected = ("forward", b"luaopen_alias\0provider.#9")
+            self.assertIn(expected, self.inspect(data, ("PE", machine, None), True)[1])
+            struct.pack_into("<I", data, 912, 0x1000)
+            self.assertNotIn(expected, self.inspect(data, ("PE", machine, None), True)[1])
+            struct.pack_into("<H", data, 920, 5)
+            limited = self.inspect(data, ("PE", machine, None), True)[1]
+            self.assertIn(("export_limit", b"1"), limited)
+            self.assertIn(("import", b"first.dll"), limited)
+            struct.pack_into("<I", data, 576, 0)
+            self.assertIsNone(self.inspect(data, ("PE", machine, None)))
 
 
 class PortableSymbolTests(unittest.TestCase):
@@ -256,6 +346,40 @@ class SnapshotInputTests(unittest.TestCase):
         for candidate in invalid:
             with self.subTest(candidate=candidate):
                 self.assertFalse(portable_launcher.valid_snapshot_comparison(candidate))
+
+    def test_one_closed_stream_does_not_keep_waking_the_supervisor(self):
+        event = portable_launcher.threading.Event
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            finish = root / "finish"
+
+            class CompletionEvent(event):
+                generation = 0
+                delivered = -1
+
+                def set(self):
+                    self.generation += 1
+                    super().set()
+
+                def wait(self, timeout=None):
+                    ready = super().wait(timeout)
+                    if ready:
+                        if self.generation == self.delivered:
+                            raise AssertionError("same pipe completion delivered twice")
+                        self.delivered = self.generation
+                    elif self.generation and not finish.exists():
+                        finish.touch()
+                    return ready
+
+            child = ("import os,sys,time\nos.close(2)\n"
+                     "while not os.path.exists(sys.argv[1]): time.sleep(0.005)\n"
+                     "sys.stdout.buffer.write(b'done')")
+            with patch.object(portable_launcher, "threading", wraps=portable_launcher.threading) as threads:
+                threads.Event.side_effect = (CompletionEvent(), event(), event())
+                result = portable_launcher.run_bounded_process(
+                    [sys.executable, "-I", "-S", "-c", child, str(finish)], root,
+                    os.environ.copy(), 5, 1024, 1024)
+            self.assertEqual(result, (b"done", b"", 0))
 
     def test_bounded_subprocess_output_timeout_and_exit_race(self):
         with tempfile.TemporaryDirectory() as temporary:

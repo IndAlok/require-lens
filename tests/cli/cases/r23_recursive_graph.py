@@ -105,6 +105,19 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     subcases.append({"id": "R23.oracle", "status": "pass",
                      "detail": "independent require oracle confirms the recursive candidate chain"})
 
+    for name, dependencies in {"cross": ["left", "right"], "left": ["right"],
+                               "right": ["left"]}.items():
+        (tree / (name + ".lua")).write_text(
+            "".join(f'require("{dep}")\n' for dep in dependencies), encoding="utf-8")
+    cross = lens(version, "cross", lua_path=lua_path, cpath=str(empty / "?.so"),
+                 cwd=tmp, extra_args=args)
+    assert cross.returncode == 0, cross.stderr
+    edges = parse_json_report(cross)["dependency_graph"]["edges"]
+    assert [(edge["from"], edge["to"], edge["relation"]) for edge in edges] == [
+        (1, 2, "new"), (1, 3, "new"), (2, 3, "shared"), (3, 2, "cycle")]
+    subcases.append({"id": "R23.cross-cycle", "status": "pass",
+                     "detail": "a back-edge between independently discovered branches closes a cycle"})
+
     budget_root = tree / "budget.lua"
     budget_names = [f"budget.m{index:02d}" for index in range(1, 10)]
     budget_root.write_text("\n".join(

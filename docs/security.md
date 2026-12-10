@@ -1,6 +1,6 @@
 # Security model
 
-Require Lens separates static inspection from cooperative in-process tracing.
+Static inspection, supervised CLI execution and in-process tracing have different trust boundaries.
 
 ## Static CLI
 
@@ -32,6 +32,24 @@ operation bounds each input to 8 MiB, runtime to 10 seconds, stdout to 8 MiB
 and stderr to 64 KiB. Timeouts and output overflow terminate the child process
 group on POSIX systems; Windows terminates the child process.
 
+## Supervised execution
+
+`--startup FILE` executes that file. `--probe-searchers` invokes searchers,
+including ones that can open a native library. `--trace-load` calls the real
+`require` and can execute the module and its dependencies. Use these modes
+only with applications you trust. The child retains your permissions. On
+Linux, an address-space limit applies separately to each process. On Windows
+10+, the launcher verifies job membership before it resumes the child and
+limits both per-process and total job memory. An unsupported Windows job
+configuration fails closed. Neither facility isolates filesystem or network
+access. See [observed modes](observed-modes.md) for deadlines, cancellation
+and other limits.
+
+Use `--snapshot --redact` for a shareable starting point, not a guarantee of
+anonymity. It withholds context and package paths, adapter metadata and module
+identities. Compare private originals before redacting the difference:
+anonymized names do not carry stable identity across snapshots.
+
 ## Live API
 
 `docs/library-api.md` describes the cooperative Lua API. Snapshotting reads
@@ -48,6 +66,5 @@ credential assignments before rendering, but pattern-based redaction cannot
 guarantee removal of every secret in arbitrary text. Review a report before
 sharing it. Require Lens does not send reports or other data over the network.
 
-For security issues, use GitHub's private vulnerability reporting for the
-Require Lens repository when it is enabled. Do not include secrets in a public
-issue.
+Report security issues [privately](../SECURITY.md), without putting secrets in
+a public issue.

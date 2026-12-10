@@ -14,10 +14,17 @@ if [[ -z "$lua_bin" ]]; then
     exit 2
   fi
 fi
-mkdir -p build/bin
+for variable in "${!LUA_INIT@}"; do
+  unset "$variable"
+done
+mkdir -p build/bin build/share/require-lens
 "$lua_bin" tools/bundle.lua src build/require-lens.lua "$version"
 cp src/compile-probe.lua build/compile-probe.lua
 cp src/source_deps.lua build/source-deps.lua
+cp build/{require-lens,compile-probe,source-deps}.lua build/share/require-lens/
+cp src/{diagnostics,observed}.lua VERSION build/share/require-lens/
+cp examples/adapters/luarocks_loader.lua build/share/require-lens/luarocks-loader.lua
+cp bin/require-lens.py bin/windows_job.py build/bin/
 cp bin/require-lens build/bin/require-lens
 chmod 0755 build/bin/require-lens
 printf 'built bundle: build/require-lens.lua\n'

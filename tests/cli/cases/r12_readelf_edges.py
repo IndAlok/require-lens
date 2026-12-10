@@ -198,10 +198,13 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
                    ldflags=[f"-Wl,--version-script={version_map}"])
     proc = lens(version, "demo", lua_path=empty_path,
                 cpath=str(versioned.parent / "?.so"), cwd=tmp)
-    assert proc.returncode == 3, proc.stderr.decode()
+    assert proc.returncode == 0, proc.stderr.decode()
     report = parse_json_report(proc)
-    assert "ENTRY_UNCONFIRMED" in findings(report)
-    subcases.append({"id": "R12.d", "status": "pass", "detail": "versioned symbol"})
+    assert "C_FILE" in findings(report)
+    actual = oracle(version, "assert(require('demo') == true)", cwd=tmp,
+                    env_extra={"LUA_PATH": empty_path, "LUA_CPATH": str(versioned.parent / "?.so")})
+    assert actual.returncode == 0, actual.stderr.decode()
+    subcases.append({"id": "R12.d", "status": "pass", "detail": "default-version symbol loads"})
 
     tools = tmp / "tools"
     make_tools(tools, "real")

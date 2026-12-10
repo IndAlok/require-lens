@@ -1,0 +1,774 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/IndAlok/require-lens/blob/main/docs/schemas/require-lens-observation-v1.schema.json",
+  "title": "Require Lens supervised runtime observations",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/doctor"
+    },
+    {
+      "$ref": "#/$defs/probe"
+    },
+    {
+      "$ref": "#/$defs/load"
+    }
+  ],
+  "$defs": {
+    "doctor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "operation",
+        "outcome",
+        "runtime",
+        "searcher_slots",
+        "path_type",
+        "cpath_type",
+        "suppressed_init_count",
+        "redacted"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "operation": {
+          "const": "doctor"
+        },
+        "outcome": {
+          "enum": [
+            "available",
+            "incomplete"
+          ]
+        },
+        "runtime": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "searcher_slots": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "cpath_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "suppressed_init_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "redacted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "searcher": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "outcome"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outcome": {
+          "enum": [
+            "error",
+            "miss",
+            "loader",
+            "no-loader"
+          ]
+        },
+        "return_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "return_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "loader_data_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "error_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "value_type": {
+          "$ref": "#/$defs/luaType"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "error"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "error_type"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "loader"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "return_count",
+              "return_type"
+            ],
+            "properties": {
+              "return_type": {
+                "const": "function"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "miss"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "return_count",
+              "return_type"
+            ],
+            "properties": {
+              "return_type": {
+                "enum": [
+                  "string",
+                  "number"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "no-loader"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "return_count",
+              "return_type"
+            ]
+          }
+        }
+      ]
+    },
+    "probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "operation",
+        "startup",
+        "redacted",
+        "module",
+        "outcome",
+        "field",
+        "searchers",
+        "searchers_truncated"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "operation": {
+          "const": "probe-searchers"
+        },
+        "startup": {
+          "type": "boolean"
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "module": {
+          "type": "string",
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^(?:<module>|[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)$"
+        },
+        "outcome": {
+          "enum": [
+            "not-found",
+            "already-loaded",
+            "loader-selected",
+            "searcher-error",
+            "uncertain"
+          ]
+        },
+        "field": {
+          "enum": [
+            "loaders",
+            "searchers"
+          ]
+        },
+        "searchers": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/searcher"
+          }
+        },
+        "selected": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "searchers_truncated": {
+          "type": "boolean"
+        },
+        "loaded_type": {
+          "$ref": "#/$defs/luaType"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "redacted": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "module": {
+                "const": "<module>"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "already-loaded"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "loaded_type"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "loader-selected"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "required": [
+              "selected"
+            ]
+          }
+        }
+      ]
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sequence",
+        "kind",
+        "depth"
+      ],
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "enum": [
+            "trace-start",
+            "loader-start",
+            "loader-finish",
+            "loader-error",
+            "searcher-start",
+            "searcher-result",
+            "searcher-error"
+          ]
+        },
+        "module": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "module_invalid_utf8": {
+          "type": "boolean"
+        },
+        "module_truncated": {
+          "type": "boolean"
+        },
+        "mode": {
+          "const": "load"
+        },
+        "timing_clock": {
+          "enum": [
+            "unavailable",
+            "process-cpu"
+          ]
+        },
+        "searchers": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "searcher": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outcome": {
+          "enum": [
+            "nil",
+            "miss",
+            "loader",
+            "other"
+          ]
+        },
+        "duration_clock": {
+          "enum": [
+            "unavailable",
+            "process-cpu"
+          ]
+        },
+        "duration_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "duration_available": {
+          "type": "boolean"
+        },
+        "error_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "result_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "return_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "return_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "return_types": {
+          "$ref": "#/$defs/tupleTypes"
+        },
+        "return_types_truncated": {
+          "type": "boolean"
+        },
+        "result_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "result_types": {
+          "$ref": "#/$defs/tupleTypes"
+        },
+        "result_types_truncated": {
+          "type": "boolean"
+        },
+        "argument_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "argument_types": {
+          "$ref": "#/$defs/tupleTypes"
+        },
+        "argument_types_truncated": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "trace-start"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "mode",
+              "timing_clock",
+              "searchers"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "loader-start"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "searcher",
+              "argument_count",
+              "argument_types"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "searcher-start"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "searcher",
+              "argument_count",
+              "argument_types"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "searcher-result"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "searcher",
+              "outcome",
+              "return_count",
+              "return_type",
+              "return_types",
+              "duration_available"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "loader-finish"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "searcher",
+              "result_count",
+              "result_type",
+              "result_types",
+              "duration_available"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "searcher-error"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "searcher",
+              "error_type",
+              "duration_available"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "loader-error"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "searcher",
+              "error_type",
+              "duration_available"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "duration_available": {
+                "const": true
+              }
+            },
+            "required": [
+              "duration_available"
+            ]
+          },
+          "then": {
+            "required": [
+              "duration_seconds"
+            ],
+            "properties": {
+              "duration_clock": {
+                "const": "process-cpu"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "load": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "operation",
+        "startup",
+        "redacted",
+        "module",
+        "outcome",
+        "events",
+        "event_limit",
+        "depth_limit",
+        "truncated",
+        "restored_slots",
+        "changed_slots",
+        "searcher_table_replaced",
+        "package_table_replaced",
+        "timing_clock"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "operation": {
+          "const": "trace-load"
+        },
+        "startup": {
+          "type": "boolean"
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "module": {
+          "type": "string",
+          "maxLength": 255,
+          "minLength": 1,
+          "pattern": "^(?:<module>|[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)$"
+        },
+        "outcome": {
+          "enum": [
+            "raised",
+            "returned"
+          ]
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "$ref": "#/$defs/event"
+          }
+        },
+        "event_limit": {
+          "const": 1024
+        },
+        "depth_limit": {
+          "const": 32
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "restored_slots": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changed_slots": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "searcher_table_replaced": {
+          "type": "boolean"
+        },
+        "package_table_replaced": {
+          "type": "boolean"
+        },
+        "timing_clock": {
+          "enum": [
+            "unavailable",
+            "process-cpu"
+          ]
+        },
+        "return_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "first_return_type": {
+          "$ref": "#/$defs/luaType"
+        },
+        "error_type": {
+          "$ref": "#/$defs/luaType"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "outcome": {
+              "const": "returned"
+            }
+          },
+          "required": [
+            "return_count",
+            "first_return_type"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "error_type"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "raised"
+            }
+          },
+          "required": [
+            "error_type"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "return_count"
+                ]
+              },
+              {
+                "required": [
+                  "first_return_type"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "redacted": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "module": {
+                "const": "<module>"
+              },
+              "events": {
+                "items": {
+                  "properties": {
+                    "module": {
+                      "const": "<module>"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "luaType": {
+      "enum": [
+        "nil",
+        "string",
+        "number",
+        "boolean",
+        "table",
+        "function",
+        "thread",
+        "userdata",
+        "cdata"
+      ]
+    },
+    "tupleTypes": {
+      "type": "string",
+      "pattern": "^(?:(?:nil|string|number|boolean|table|function|thread|userdata|cdata)(?:,(?:nil|string|number|boolean|table|function|thread|userdata|cdata)){0,15})?$",
+      "maxLength": 160
+    }
+  }
+}

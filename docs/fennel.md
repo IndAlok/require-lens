@@ -84,7 +84,20 @@ macro searchers, mutable macro functions and other external compiler inputs
 cannot be inferred. Declare those inputs or do not use this cache example.
 Files are bounded to 1 MiB each, and at most 16 dependency files are tracked.
 
-Artifacts are runtime-specific Lua bytecode. The example uses a content key
+Per instance, `event_limit` keeps the latest 256 events by default. `events_dropped`
+counts discarded entries (up to one billion); `events_truncated` marks an
+incomplete history. Event string fields are capped at 4 KiB. The module
+fingerprint history and macro provenance history each retain at most 64
+entries and 8 MiB of key and signature bytes. Set `history_limit` or
+`history_bytes` to lower those caps, including to zero. `history_truncated`
+means evidence was discarded. Evicting a module fingerprint loses change
+notices, not the on-disk fingerprint check. An already-loaded macro whose
+provenance was discarded forces a compile without cache reads or writes.
+
+Artifacts are runtime-specific Lua bytecode. A read error discards partial
+input. A cache body without the target binary signature is discarded before
+it reaches Lua's loader. These checks do not validate bytecode instructions.
+The example uses a content key
 only for the filename and compares the full fingerprint stored in each record
 before accepting a hit. It stages writes in the cache directory and renames
 the completed file. Use a private cache directory: records contain source and

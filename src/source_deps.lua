@@ -56,31 +56,81 @@ local function long_open(source, index)
   return cursor + 1, "]" .. equals .. "]"
 end
 
+local modern_escapes = _VERSION ~= "Lua 5.1" or type(rawget(_G, "jit")) == "table"
+
+local function after_newline(source, index)
+  local byte = source:byte(index)
+  if byte ~= 10 and byte ~= 13 then return index end
+  local next_byte = source:byte(index + 1)
+  if next_byte ~= byte and (next_byte == 10 or next_byte == 13) then return index + 2 end
+  return index + 1
+end
+
+local function escaped_name(source, first, last)
+  local bytes, index = {}, first
+  while index <= last do
+    local byte = source:byte(index)
+    index = index + 1
+    if byte == 92 then
+      byte = source:byte(index)
+      index = index + 1
+      if byte >= 48 and byte <= 57 then
+        local value = byte - 48
+        for _ = 1, 2 do
+          local digit = source:byte(index)
+          if not digit or digit < 48 or digit > 57 then break end
+          value = value * 10 + digit - 48
+          index = index + 1
+        end
+        byte = value
+      elseif modern_escapes and byte == 120 then
+        local digits = source:sub(index, index + 1)
+        if not digits:match("^%x%x$") then return nil end
+        byte, index = tonumber(digits, 16), index + 2
+      elseif modern_escapes and byte == 117 then
+        if source:byte(index) ~= 123 then return nil end
+        index = index + 1
+        local start, value = index, 0
+        while index <= last and source:byte(index) ~= 125 do
+          local digit = tonumber(source:sub(index, index), 16)
+          if not digit then return nil end
+          value = value * 16 + digit
+          if value > 127 then return nil end
+          index = index + 1
+        end
+        if index == start or index > last then return nil end
+        byte, index = value, index + 1
+      elseif modern_escapes and byte == 122 then
+        while index <= last and is_space(source:byte(index)) do index = index + 1 end
+        byte = nil
+      elseif modern_escapes or string.find("abfnrtv", string.char(byte), 1, true) then
+        return nil
+      end
+    end
+    if byte then
+      if not (is_ascii_continue(byte) or byte == 45 or byte == 46)
+        or #bytes >= M.MAX_MODULE_BYTES then return nil end
+      bytes[#bytes + 1] = string.char(byte)
+    end
+  end
+  return table.concat(bytes)
+end
+
 local function lexical_scan(source)
   local length = #source
   local index, line, tokens = 1, 1, 0
   local truncated = false
 
   local function advance(last)
-    local cursor = index
-    while cursor <= last do
-      local byte = source:byte(cursor)
-      if byte == 13 then
+    while index <= last do
+      local byte = source:byte(index)
+      if byte == 10 or byte == 13 then
         line = line + 1
-        if source:byte(cursor + 1) == 10 then
-          if cursor + 1 <= last then
-            cursor = cursor + 1
-          else
-            last = last + 1
-            cursor = cursor + 1
-          end
-        end
-      elseif byte == 10 then
-        line = line + 1
+        index = after_newline(source, index)
+      else
+        index = index + 1
       end
-      cursor = cursor + 1
     end
-    index = last + 1
   end
 
   local function skip_space_and_comments()
@@ -99,11 +149,7 @@ local function lexical_scan(source)
           end
           advance(close_start + #closing - 1)
         else
-          local newline = source:find("\n", body_start, true)
-          local carriage = source:find("\r", body_start, true)
-          if newline == nil or (carriage ~= nil and carriage < newline) then
-            newline = carriage
-          end
+          local newline = source:find("[\r\n]", body_start)
           if newline == nil then
             advance(length)
           else
@@ -135,12 +181,28 @@ local function lexical_scan(source)
       while cursor <= length do
         local current = source:byte(cursor)
         if current == quote then
-          local value = plain and source:sub(index + 1, cursor - 1) or nil
+          local value
+          if plain then
+            if cursor - index - 1 <= M.MAX_MODULE_BYTES then
+              value = source:sub(index + 1, cursor - 1)
+            end
+          else
+            value = { first = index + 1, last = cursor - 1 }
+          end
           advance(cursor)
           return "string", value, start_line
         elseif current == 92 then
           plain = false
-          cursor = cursor + 2
+          cursor = cursor + 1
+          local escaped = source:byte(cursor)
+          if escaped == 10 or escaped == 13 then
+            cursor = after_newline(source, cursor)
+          elseif modern_escapes and escaped == 122 then
+            cursor = cursor + 1
+            while cursor <= length and is_space(source:byte(cursor)) do cursor = cursor + 1 end
+          else
+            cursor = cursor + 1
+          end
         elseif current == 10 or current == 13 then
           return "invalid", nil, start_line
         else
@@ -155,10 +217,11 @@ local function lexical_scan(source)
       if body_after ~= nil then
         local close_start = source:find(closing, body_after, true)
         if close_start == nil then return "invalid", nil, start_line end
-        local body_start = body_after
-        if source:byte(body_start) == 10 then body_start = body_start + 1 end
-        local value = source:sub(body_start, close_start - 1)
-        if value:find("[\r\n]" ) then value = nil end
+        local body_start = after_newline(source, body_after)
+        local value
+        if close_start - body_start <= M.MAX_MODULE_BYTES then
+          value = source:sub(body_start, close_start - 1)
+        end
         advance(close_start + #closing - 1)
         return "string", value, start_line
       end
@@ -174,6 +237,11 @@ local function lexical_scan(source)
       return "identifier", value, start_line
     end
 
+    if (byte == 46 or byte == 58) and source:byte(index + 1) == byte then
+      local last = index + (byte == 46 and source:byte(index + 2) == 46 and 2 or 1)
+      advance(last)
+      return "symbol", source:sub(start, last), start_line
+    end
     advance(index)
     return "symbol", source:sub(start, start), start_line
   end
@@ -223,7 +291,9 @@ local function scanner(source)
   end
 
   local function add_literal(token)
-    if token.value == nil or not valid_module_name(token.value) then
+    local name = token.value
+    if type(name) == "table" then name = escaped_name(source, name.first, name.last) end
+    if name == nil or not valid_module_name(name) then
       result.unsupported_literals = result.unsupported_literals + 1
       return
     end
@@ -232,7 +302,7 @@ local function scanner(source)
       return
     end
     result.literal_requires[#result.literal_requires + 1] = {
-      module = token.value,
+      module = name,
       line = token.line,
     }
   end

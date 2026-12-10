@@ -1,5 +1,5 @@
 from pathlib import Path
-from rl_harness import lens, parse_json_report
+from rl_harness import lens, oracle, parse_json_report
 
 
 def run(version: str, tmp: Path, subcases: list[dict]) -> None:
@@ -79,6 +79,39 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     ]
     subcases.append({"id": "R21.lines", "status": "pass",
                      "detail": "CR-only line comments and literal locations match source lines"})
+
+    # Compare decoded call arguments with an inert recorder, not the scanner.
+    lines = [
+        br'local value = "prefix" .. require("part\046one")',
+        br'require("prefix\x2ename")',
+        b'local continued = "skip\\' + b"\r\n" + b'this string"',
+        b'require([=[\n\rlong.name]=])',
+    ]
+    if version != "5.1.5":
+        lines.append(br'require("name\z' + b"\n\r" + b'  .suffix")')
+    if version not in ("5.1.5", "5.2.4"):
+        lines.append(br'require("utf\u{002e}name")')
+    fixture = tree / "spellings.lua"
+    fixture.write_bytes(b"\n\r".join(lines) + b"\n")
+    observed = oracle(version,
+                      'require = function(s) print(s); return "" end; '
+                      'assert(loadfile(os.getenv("FIXTURE")))()',
+                      cwd=tmp, env_extra={"FIXTURE": str(fixture)})
+    assert observed.returncode == 0, observed.stderr
+    scanned = lens(version, "spellings", lua_path=str(tree / "?.lua"),
+                   cpath=str(tmp / "empty/?.so"), cwd=tmp,
+                   extra_args=["--source-dependencies"])
+    assert scanned.returncode == 0, scanned.stderr
+    analysis = parse_json_report(scanned)["source_analysis"]
+    calls = analysis["literal_requires"]
+    assert [c["module"] for c in calls] == observed.stdout.decode("ascii").splitlines()
+    expected_lines = [1, 2, 5] + ([7] if version != "5.1.5" else [])
+    if version not in ("5.1.5", "5.2.4"):
+        expected_lines.append(9)
+    assert [c["line"] for c in calls] == expected_lines, (version, calls)
+    assert not analysis["truncated"] and analysis["unsupported_literals"] == 0
+    subcases.append({"id": "R21.spellings", "status": "pass",
+                     "detail": "decoded names and physical lines agree with the interpreter fixture"})
 
     invalid_tree = tmp / "invalid"
     invalid_tree.mkdir()

@@ -18,6 +18,12 @@ local function request(operation, path, extra)
   return kind, detail
 end
 
+local function readelf(operation, path)
+  local status, data = request(operation, path)
+  local bytes = status == "bytes" and #data <= 131072 and util.unhex(data)
+  return { ok = not not bytes, output = bytes or "", status = bytes and 0 or 1 }
+end
+
 function M.new()
   return {
     classify = function(_, path)
@@ -38,6 +44,46 @@ function M.new()
         kind = "uninspected", blocks = true,
         limit = "Candidate '" .. path .. "': " .. detail,
       }
+    end,
+    loader_cache = function(_, path)
+      local kind, detail = request("ld-cache", path)
+      return kind == "bytes" and #detail <= 524288 and util.unhex(detail) or nil
+    end,
+    cwd = function(_, path)
+      local kind, detail = request("cwd", path)
+      return kind == "directory" and util.unhex(detail) or nil
+    end,
+    read_header = function(_, path)
+      local kind, detail = request("prefix", path)
+      return kind == "prefix" and util.unhex(detail) or nil
+    end,
+    readelf_dynsyms = function(_, path) return readelf("elf-symbols", path) end,
+    readelf_dynamic = function(_, path) return readelf("elf-dynamic", path) end,
+    foreign_dependencies = function(_, path)
+      local kind, detail = request("native-deps", path)
+      if kind ~= "deps" then return nil end
+      local format, encoded = detail:match("^([^|]+)|(.*)$")
+      if format ~= "PE" and format ~= "Mach-O" then return nil end
+      local result = { format = format, dependencies = {} }
+      for item in encoded:gmatch("[^,]+") do
+        local typ, hex = item:match("^([a-z_]+):(%x+)$")
+        local name = hex and util.unhex(hex)
+        if not name then return nil end
+        if typ == "install_name" then result.install_name = name
+        elseif typ == "export_limit" then result.export_limit = true
+        elseif typ == "forward" then
+          local symbol, target = name:match("^([^%z]+)%z([^%z]+)$")
+          if not target then return nil end
+          result.forwarders = result.forwarders or {}
+          result.forwarders[#result.forwarders + 1] = { symbol = symbol, target = target }
+        elseif typ == "build" then
+          local platform, minimum, sdk = name:match("^(%d+):(%d+%.%d+%.%d+):(%d+%.%d+%.%d+)$")
+          if not sdk then return nil end
+          result.targets = result.targets or {}
+          result.targets[#result.targets + 1] = { platform = platform, minimum = minimum, sdk = sdk }
+        else result.dependencies[#result.dependencies + 1] = { kind = typ, name = name } end
+      end
+      return result
     end,
     native_identity = function(_, path)
       return request("native", path)

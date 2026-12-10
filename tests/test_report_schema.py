@@ -26,12 +26,14 @@ LAUNCHERS = (REPO / "bin" / "require-lens", REPO / "bin" / "require-lens.py")
 def run_report(launcher: Path, lua: Path, module: str, cwd: Path,
                lua_path: str, cpath: str, redact: bool = False,
                source_dependencies: bool = False, dependency_graph: bool = False,
-               dependency_graph_depth: int | None = None):
+               dependency_graph_depth: int | None = None, native_dependencies: bool = False):
     command = [str(launcher), "--lua", str(lua), "--format", "json"]
     if launcher.suffix == ".py":
         command.insert(0, sys.executable)
     if redact:
         command.append("--redact")
+    if native_dependencies:
+        command.append("--native-dependencies")
     if source_dependencies:
         command.append("--source-dependencies")
     if dependency_graph:
@@ -73,6 +75,40 @@ def validate(validator: Draft202012Validator, report: dict, label: str) -> None:
             for error in errors
         )
         raise AssertionError("%s violates report schema: %s" % (label, details))
+
+
+def check_module_inspection(lua: Path, cwd: Path) -> int:
+    schema = json.loads((SCHEMA_V1.parent / "require-lens-module-inspection-v1.schema.json")
+                        .read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    script = cwd / "inspect.lua"
+    script.write_text(
+        'local rl = dofile(arg[1])\n'
+        'local name = "schema.inspection"\n'
+        'package.loaded[name] = false\n'
+        'local default = assert(rl.inspect(name))\n'
+        'local observed = assert(rl.inspect(name, { include_registry = true }))\n'
+        'debug = nil\n'
+        'local no_debug = dofile(arg[1])\n'
+        'local unavailable = assert(no_debug.inspect(name, { include_registry = true }))\n'
+        'print(assert(rl.encode_json(rl.array({ default, observed, unavailable }))))\n',
+        encoding="utf-8",
+    )
+    process = subprocess.run([lua, script, REPO / "src/diagnostics.lua"], cwd=cwd,
+                             env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                             capture_output=True, check=True, timeout=15)
+    reports = json.loads(process.stdout)
+    assert [report["registry"]["status"] for report in reports] == [
+        "not-requested", "observed", "unavailable"]
+    for report in reports:
+        validate(validator, report, "single-module inspection")
+    observed = reports[1]
+    assert not validator.is_valid(dict(observed, unsupported=True))
+    broken = dict(observed, preload={"table_type": "table", "value_type": "nil",
+                                    "present": True, "truthy": True})
+    assert not validator.is_valid(broken)
+    return 5
 
 
 def run_snapshot(lua: Path, cwd: Path) -> dict:
@@ -372,6 +408,9 @@ def main() -> int:
     validator_v2 = Draft202012Validator(schema_v2)
     validator_v3 = Draft202012Validator(schema_v3)
     validator_v4 = Draft202012Validator(schema_v4)
+    native_schema = json.loads((SCHEMA_V1.parent / "require-lens-native-dependencies-v2.schema.json").read_text())
+    Draft202012Validator.check_schema(native_schema)
+    native_validator = Draft202012Validator(native_schema)
     snapshot_validator = Draft202012Validator(snapshot_schema)
     snapshot_validator_v2 = Draft202012Validator(snapshot_schema_v2)
     comparison_validator = Draft202012Validator(comparison_schema)
@@ -391,6 +430,7 @@ def main() -> int:
         empty_lua = str(empty / "?.lua")
         empty_c = str(empty / "?.so")
 
+        passed += check_module_inspection(args.lua, root)
         snapshot = run_snapshot(args.lua, root)
         check_snapshot_schema(snapshot_validator, snapshot)
         passed += 4
@@ -403,7 +443,21 @@ def main() -> int:
             raise AssertionError("redacted context snapshot retained its path prefix")
         passed += 6
 
+        subprocess.run(["cc", "-fPIC", "-shared", "-nostdlib", "-x", "c", "-", "-o",
+                        str(module_dir / "nativeprobe.so")], input=b"int luaopen_nativeprobe(void *s) { return 0; }",
+                       check=True)
         for launcher_index, launcher in enumerate(LAUNCHERS):
+            for redact in (True, False):
+                status, native, _ = run_report(launcher, args.lua, "nativeprobe", root,
+                    empty_lua, str(module_dir / "?.so"), redact=redact, native_dependencies=True)
+                assert status == 0 and native["objects"] and native["symbols"]
+                validate(native_validator, native, "native dependency report")
+                assert not native_validator.is_valid({**native, "provider_selected": True})
+                if redact:
+                    assert "nativeprobe" not in json.dumps(native)
+                    assert not native_validator.is_valid({**native, "objects": [
+                        {**native["objects"][0], "path": "/private/module"}]})
+                passed += 1
             if not launcher.is_file():
                 raise AssertionError("missing launcher: %s" % launcher)
             passed += check_snapshot_comparisons(

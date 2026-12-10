@@ -61,6 +61,38 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIsInstance(peak_rss, int)
         self.assertGreater(peak_rss, 0)
 
+    def test_sampled_memory_includes_child(self):
+        with tempfile.TemporaryDirectory() as temp:
+            observed = {}
+            code = "import subprocess; subprocess.run(['/bin/sleep', '0.12'], check=True)"
+            benchmark.run_command([sys.executable, "-c", code], env=os.environ.copy(),
+                                  cwd=Path(temp), timeout=3, collect_rss=True,
+                                  observations=observed)
+            self.assertGreaterEqual(observed["observed_descendants"], 1)
+            self.assertGreater(observed["sampled_tree_rss_kib"], 0)
+
+    def test_exit_wait_without_pidfd(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(
+                os, "pidfd_open", side_effect=OSError, create=True):
+            size, _, data = benchmark.run_command(
+                [sys.executable, "-c", "print('done')"], cwd=Path(temp),
+                env=os.environ.copy(), timeout=2)
+            self.assertEqual((size, data), (5, b"done\n"))
+
+    def test_exit_wait_after_early_stream_close(self):
+        with tempfile.TemporaryDirectory() as temp, self.assertRaisesRegex(
+                benchmark.BenchmarkError, "timed out"):
+            benchmark.run_command(
+                [sys.executable, "-c", "import os,time;os.close(1);os.close(2);time.sleep(2)"],
+                cwd=Path(temp), env=os.environ.copy(), timeout=.08)
+
+    def test_stderr_has_an_independent_output_limit(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(benchmark, "OUTPUT_LIMIT", 5):
+            with self.assertRaisesRegex(benchmark.BenchmarkError, "output limit"):
+                benchmark.run_command(
+                    [sys.executable, "-c", "import os;os.write(2,b'123456')"],
+                    cwd=Path(temp), env=os.environ.copy(), timeout=2)
+
     def test_measure_excludes_rss_pass_from_timing_samples(self):
         observed = []
 
