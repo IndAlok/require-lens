@@ -161,9 +161,25 @@ jobs:
           persist-credentials: false
       - run: make test-neovim
 
+  openresty:
+    name: OpenResty 1.31.9.1 worker adapter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OpenResty build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential ca-certificates curl gnupg libpcre2-dev libssl-dev \
+            perl python3 zlib1g-dev
+      - run: make test-openresty
+
   release:
     name: Release archive and cold install
-    needs: [workflow-lint, python-compat, linux-full, nix, neovim, portable]
+    needs: [workflow-lint, python-compat, linux-full, nix, neovim, openresty, portable]
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:

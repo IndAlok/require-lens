@@ -138,6 +138,9 @@ def smoke(lua, extracted, tmp):
     neovim_adapter = extracted / "examples/adapters/neovim.lua"
     if not neovim_adapter.is_file():
         raise ValueError("portable archive is missing the Neovim adapter")
+    openresty_adapter = extracted / "examples/adapters/openresty.lua"
+    if not openresty_adapter.is_file():
+        raise ValueError("portable archive is missing the OpenResty adapter")
     first, second = tmp / "app space", tmp / "installed"
     cwd = tmp / "outside"
     for directory in (first, second, cwd):

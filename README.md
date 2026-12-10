@@ -60,6 +60,10 @@ For LuaRocks loader and multiple-tree diagnostics, see the
 For cooperative inspection and tracing inside a trusted Neovim session, see
 the [Neovim guide](docs/neovim.md).
 
+For worker-state inspection and traced `require` calls in an initialized
+OpenResty or compatible `ngx_lua` environment, see the
+[OpenResty guide](docs/openresty.md).
+
 Use the portable ZIP on macOS, Windows, or Linux without GNU inspection tools.
 It runs with Python 3.9+ and the Lua versions listed in the
 [runtime matrix](docs/platform-support.md). See
@@ -132,6 +136,7 @@ provides `make install` and `make uninstall`.
 | `make test-matrix` | Run all acceptance cases across pinned PUC Lua and LuaJIT builds |
 | `make test-fennel` | Run the pinned Fennel integration on Lua 5.4 |
 | `make test-neovim` | Test the adapter on pinned Neovim 0.12.6 and 0.13.0 releases |
+| `make test-openresty` | Build signed, pinned OpenResty and test worker behavior with code cache on and off |
 | `make demo` | Show a native module ABI mismatch |
 | `make demo-fennel` | Run the Fennel searcher and cache demonstration |
 | `make dist` | Build the Linux archive and checksums |
@@ -145,6 +150,7 @@ provides `make install` and `make uninstall`.
 - [Nix and isolated environments](docs/nix.md)
 - [LuaRocks loaders and trees](docs/luarocks.md)
 - [Neovim runtimepath and loader](docs/neovim.md)
+- [OpenResty worker diagnostics](docs/openresty.md)
 - [CI example](docs/ci.md)
 - [Report schema](docs/report-schema.md)
 - [Limits and Linux tool requirements](docs/limits.md)

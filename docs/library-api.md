@@ -145,7 +145,9 @@ Each callback receives the caller's `input` value and returns one value. Adapter
 callbacks are application code and can do anything allowed by the process. The
 explicit `allow_execution` option is required on every call. Results and
 declared metadata are copied with raw table iteration, restricted to bounded
-JSON-compatible values, and rejected on cycles or unsupported values. At most
+JSON-compatible values, and rejected on cycles, invalid UTF-8, or unsupported
+values. Invalid callback output returns `invalid-adapter-result` before it can
+break later JSON serialization. At most
 32 adapters can be registered; each metadata field is capped at 64 KiB, and a
 callback result at 4 MiB. Callback errors are reported; their messages are
 omitted unless `include_messages = true` because they may contain sensitive
@@ -158,3 +160,8 @@ The Fennel example at `examples/adapters/fennel_cache.lua` consumes cache and
 searcher facts supplied by the application. It does not run the Fennel searcher,
 read a cache, or verify the supplied claims. Its tests demonstrate that adapter
 findings remain tied to their stated observation source.
+
+The [Neovim adapter](neovim.md) and [OpenResty adapter](openresty.md) read
+application-specific runtime state through cooperative APIs. They are loaded
+explicitly by trusted application code and do not run during static CLI
+inspection.

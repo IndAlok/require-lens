@@ -21,6 +21,8 @@
   that compares manifest evidence, effective paths and traced `require` results.
 - Added a cooperative Neovim adapter for runtimepath candidates, package state
   and authorized load traces, tested against Neovim 0.12.6 and 0.13.0.
+- Added a cooperative `ngx_lua` worker adapter and signed-source OpenResty
+  integration for code-cache on/off behavior, custom searchers and load traces.
 - Clarified the `package.searchpath` comparison and Lua 5.4 source-versus-binary
   compatibility example.
 

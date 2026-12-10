@@ -1099,4 +1099,164 @@ return function(T, eq)
       assert(diagnostics.unregister_adapter(adapter.id))
     end, { module, failure_module, "luarocks.loader" })
   end)
+
+  T.test("U53 OpenResty adapter reports raw sparse package state", function()
+    local original_package = rawget(_G, "package")
+    local original_ngx = rawget(_G, "ngx")
+    local original_version = rawget(_G, "_VERSION")
+    local original_jit = rawget(_G, "jit")
+    local ok, result = pcall(function()
+      local function forbidden()
+        error("snapshot invoked a table metamethod")
+      end
+      local trapped = {
+        __index = forbidden,
+        __pairs = forbidden,
+        __tostring = forbidden,
+      }
+      local loaded = setmetatable({
+        false_module = false,
+        [string.rep("n", 256)] = true,
+        [string.char(255)] = true,
+      }, trapped)
+      local preload = setmetatable({ safe_preload = function() end }, trapped)
+      local searchers = setmetatable({
+        [1] = function() end, [3] = "invalid", [65] = "outside-budget",
+        [2147483648] = "outside-index-range",
+      }, trapped)
+      local package_table = setmetatable({
+        path = string.rep("x", 65537),
+        cpath = "./?.so",
+        config = "/;\\n;?;!;-",
+        loaded = loaded,
+        preload = preload,
+        searchers = searchers,
+      }, trapped)
+      rawset(_G, "package", package_table)
+      rawset(_G, "_VERSION", string.char(255))
+      rawset(_G, "jit", { version = string.char(255) })
+      rawset(_G, "ngx", {
+        config = {
+          ngx_lua_version = 10000, nginx_version = 1030000,
+          subsystem = string.char(255),
+        },
+      })
+
+      local adapter = dofile(arg[1] .. "/examples/adapters/openresty.lua")
+      eq(adapter.identify(), true)
+      local snapshot = adapter.snapshot({ max_names = 16 })
+      eq(snapshot.status, "ok")
+      eq(snapshot.observation, "cooperative-live")
+      eq(snapshot.runtime.lua_version, nil)
+      eq(snapshot.runtime.jit_version, nil)
+      eq(snapshot.runtime.subsystem, nil)
+      eq(snapshot.limits.lua_version_invalid_utf8, true)
+      eq(snapshot.limits.jit_version_invalid_utf8, true)
+      eq(snapshot.limits.subsystem_invalid_utf8, true)
+      eq(#snapshot.package.path, 65536)
+      eq(snapshot.limits.package_path_truncated, true)
+      eq(snapshot.loaded[1].name, "false_module")
+      eq(snapshot.loaded[1].truthy, false)
+      eq(snapshot.limits.loaded_truncated, true)
+      eq(snapshot.limits.loaded_non_utf8_names, 1)
+      eq(snapshot.preload[1].name, "safe_preload")
+      eq(snapshot.package.searchers.max_index, 64)
+      eq(#snapshot.package.searchers.entries, 2)
+      eq(snapshot.package.searchers.entries[2].index, 3)
+      eq(snapshot.package.searchers.entries[2].value_type, "string")
+      eq(snapshot.package.searchers.holes[1], 2)
+      eq(snapshot.package.searchers.truncated, true)
+
+      rawset(package_table, "path", string.rep("x", 65535) .. "\195\169")
+      local split_character = adapter.snapshot({ max_names = 16 })
+      eq(#split_character.package.path, 65535)
+      eq(split_character.limits.package_path_truncated, true)
+      eq(split_character.limits.package_path_invalid_utf8, false)
+
+      rawset(package_table, "path", string.char(255))
+      rawset(package_table, "cpath", string.char(255))
+      rawset(package_table, "config", string.char(255))
+      local invalid_paths = adapter.snapshot({ max_names = 16 })
+      eq(invalid_paths.package.path, nil)
+      eq(invalid_paths.package.cpath, nil)
+      eq(invalid_paths.package.config, nil)
+      eq(invalid_paths.limits.package_path_invalid_utf8, true)
+      eq(invalid_paths.limits.package_cpath_invalid_utf8, true)
+      eq(invalid_paths.limits.package_config_invalid_utf8, true)
+    end)
+    rawset(_G, "package", original_package)
+    rawset(_G, "ngx", original_ngx)
+    rawset(_G, "_VERSION", original_version)
+    rawset(_G, "jit", original_jit)
+    if not ok then error(result, 0) end
+  end)
+
+  T.test("U54 adapter results reject invalid UTF-8 before serialization", function()
+    local output = { path = string.char(255) }
+    assert(diagnostics.register_adapter({
+      api_version = 1,
+      id = "unit-invalid-utf8-result",
+      label = "Invalid UTF-8 result fixture",
+      snapshot = function() return output end,
+    }))
+
+    local result = assert(diagnostics.run_adapter("unit-invalid-utf8-result",
+      "snapshot", {}, { allow_execution = true }))
+    eq(result.outcome, "invalid-adapter-result")
+    assert(result.error:find("UTF-8", 1, true) ~= nil)
+
+    output = { [string.char(255)] = true }
+    result = assert(diagnostics.run_adapter("unit-invalid-utf8-result",
+      "snapshot", {}, { allow_execution = true }))
+    eq(result.outcome, "invalid-adapter-result")
+    assert(result.error:find("UTF-8", 1, true) ~= nil)
+    assert(diagnostics.unregister_adapter("unit-invalid-utf8-result"))
+  end)
+
+  T.test("U55 traced invalid byte strings stay JSON-safe without changing callbacks", function()
+    local module = string.char(255) .. "trace-module"
+    local message = "searcher miss " .. string.char(255)
+    with_package(function(ctx)
+      local calls = 0
+      rawset(ctx.searchers, 1, function(name)
+        calls = calls + 1
+        eq(name, module)
+        return message
+      end)
+
+      local probed, probe_error = diagnostics.probe_searchers(module, {
+        include_messages = true,
+      })
+      eq(probed, nil)
+      assert(probe_error:find("UTF-8", 1, true) ~= nil)
+      eq(calls, 0)
+
+      assert(diagnostics.enable_searcher_trace({ include_messages = true }))
+      local traced_searcher = rawget(ctx.searchers, 1)
+      local returned = traced_searcher(module)
+      eq(returned, message)
+      eq(calls, 1)
+      local trace = diagnostics.disable_trace()
+      assert(has_event(trace.events, "searcher-start"))
+      local invalid_module_seen, invalid_message_seen = false, false
+      for _, event in ipairs(trace.events) do
+        if event.kind == "searcher-start" then
+          eq(event.module, nil)
+          eq(event.module_invalid_utf8, true)
+          invalid_module_seen = true
+        elseif event.kind == "searcher-message" then
+          eq(event.module, nil)
+          eq(event.message, nil)
+          eq(event.module_invalid_utf8, true)
+          eq(event.message_invalid_utf8, true)
+          invalid_message_seen = true
+        end
+      end
+      eq(invalid_module_seen, true)
+      eq(invalid_message_seen, true)
+      local encoded = assert(diagnostics.encode_json(trace.events))
+      assert(encoded:find(module, 1, true) == nil)
+      assert(encoded:find(message, 1, true) == nil)
+    end, { module })
+  end)
 end

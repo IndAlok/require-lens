@@ -59,12 +59,15 @@ end
 
 M.array = json_array
 
+local valid_utf8
+
 local function json_copy(value, state, depth)
   if value == JSON_NULL then return JSON_NULL end
   local value_type = type_value(value)
   if value == nil or value_type == "boolean" then return value end
   if value_type == "string" then
     if #value > state.string_limit then return nil, "string limit exceeded" end
+    if not valid_utf8(value) then return nil, "string is not valid UTF-8" end
     state.bytes = state.bytes + #value
     if state.bytes > state.byte_limit then return nil, "byte limit exceeded" end
     return value
@@ -107,6 +110,10 @@ local function json_copy(value, state, depth)
       return nil, "key string limit exceeded"
     end
     if key_type == "string" then
+      if not valid_utf8(key) then
+        state.seen[value] = nil
+        return nil, "key is not valid UTF-8"
+      end
       state.bytes = state.bytes + #key
       if state.bytes > state.byte_limit then
         state.seen[value] = nil
@@ -205,7 +212,7 @@ local function continuation(byte)
   return byte ~= nil and byte >= 128 and byte <= 191
 end
 
-local function valid_utf8(value)
+valid_utf8 = function(value)
   local index = 1
   while index <= #value do
     local first = string_byte(value, index)
@@ -252,6 +259,14 @@ local function valid_utf8(value)
     end
   end
   return true
+end
+
+local function utf8_prefix(value, limit)
+  local prefix = string_sub(value, 1, limit)
+  while #prefix > 0 and not valid_utf8(prefix) do
+    prefix = string_sub(prefix, 1, -2)
+  end
+  return prefix, #prefix < #value
 end
 
 local function utf8_codepoint(value)
@@ -1281,10 +1296,19 @@ end
 
 local function message_text(value, options)
   if field_options(options, "include_messages") ~= true or type_value(value) ~= "string" then
-    return nil
+    return nil, false, false
   end
+  if not valid_utf8(value) then return nil, true, false end
   local limit = bounded_integer(field_options(options, "message_limit"), 512, 4096)
-  return string_sub(value, 1, limit)
+  local prefix, truncated = utf8_prefix(value, limit)
+  return prefix, false, truncated
+end
+
+local function add_message(fields, field, value, options)
+  local message, invalid_utf8, truncated = message_text(value, options)
+  if message ~= nil then fields[field] = message end
+  if invalid_utf8 then fields[field .. "_invalid_utf8"] = true end
+  if truncated then fields[field .. "_truncated"] = true end
 end
 
 function M.probe_searchers(name, options)
@@ -1293,6 +1317,7 @@ function M.probe_searchers(name, options)
   end
   local name_limit = bounded_integer(field_options(options, "name_limit"), 4096, 65536)
   if #name > name_limit then return nil, "module name exceeds the diagnostic limit" end
+  if not valid_utf8(name) then return nil, "module name is not valid UTF-8" end
 
   local package_table = rawget_value(globals, "package")
   if type_value(package_table) ~= "table" then
@@ -1309,12 +1334,26 @@ function M.probe_searchers(name, options)
   if terminator ~= nil then
     unreachable, tail_scan_truncated = has_searchers_after(searchers, terminator, limit)
   end
+  local runtime_raw = rawget_value(globals, "_VERSION")
+  local runtime_value_type = type_value(runtime_raw)
+  local runtime_version = runtime_value_type == "string" and runtime_raw or nil
+  local runtime_invalid_utf8 = runtime_value_type == "string"
+    and not valid_utf8(runtime_version)
+  local runtime_truncated = false
+  if runtime_invalid_utf8 then
+    runtime_version = nil
+  elseif runtime_version ~= nil and #runtime_version > 256 then
+    runtime_version, runtime_truncated = utf8_prefix(runtime_version, 256)
+  end
   local loaded = rawget_value(package_table, "loaded")
   local loaded_value = type_value(loaded) == "table" and rawget_value(loaded, name) or nil
   local report = {
     schema_version = 1,
     operation = "probe-searchers",
-    runtime = rawget_value(globals, "_VERSION"),
+    runtime = runtime_version,
+    runtime_value_type = runtime_value_type,
+    runtime_invalid_utf8 = runtime_invalid_utf8,
+    runtime_truncated = runtime_truncated,
     searchers_field = field,
     searchers_available = length,
     searcher_termination = terminator,
@@ -1347,7 +1386,7 @@ function M.probe_searchers(name, options)
     local results = pack(protected_call(searcher, name))
     if not results[1] then
       local entry = { index = index, outcome = "error", error_type = type_value(results[2]) }
-      entry.error_message = message_text(results[2], options)
+      add_message(entry, "error_message", results[2], options)
       report.searchers[#report.searchers + 1] = entry
       report.outcome = "searcher-error"
       report.error = entry
@@ -1369,7 +1408,7 @@ function M.probe_searchers(name, options)
       return report
     elseif returned_type == "string" then
       entry.outcome = "miss"
-      entry.message = message_text(returned, options)
+      add_message(entry, "message", returned, options)
     else
       entry.outcome = "no-loader"
     end
@@ -1427,9 +1466,12 @@ local function event(trace, kind, fields)
   for key, value in next_value, fields or {} do
     local value_type = type_value(value)
     if value_type == "string" then
-      if #value > TRACE_STRING_LIMIT then
-        item[key] = string_sub(value, 1, TRACE_STRING_LIMIT)
-        item[key .. "_truncated"] = true
+      if not valid_utf8(value) then
+        item[key .. "_invalid_utf8"] = true
+      elseif #value > TRACE_STRING_LIMIT then
+        local prefix, truncated = utf8_prefix(value, TRACE_STRING_LIMIT)
+        item[key] = prefix
+        if truncated then item[key .. "_truncated"] = true end
       else
         item[key] = value
       end
@@ -1458,7 +1500,7 @@ local function wrap_loader(trace, loader, index, module_name)
       for key, value in next_value, trace_duration(trace, started) do
         fields[key] = value
       end
-      fields.error_message = message_text(result[2], trace.options)
+      add_message(fields, "error_message", result[2], trace.options)
       event(trace, "loader-error", fields)
       raise(result[2], 0)
     end
@@ -1498,7 +1540,7 @@ local function wrap_searcher(trace, searcher, index, load_trace)
       for key, value in next_value, trace_duration(trace, started) do
         fields[key] = value
       end
-      fields.error_message = message_text(result[2], trace.options)
+      add_message(fields, "error_message", result[2], trace.options)
       event(trace, "searcher-error", fields)
       raise(result[2], 0)
     end
@@ -1515,8 +1557,8 @@ local function wrap_searcher(trace, searcher, index, load_trace)
       result[2] = wrap_loader(trace, result[2], index, module_name)
     end
     if outcome == "miss" and trace.include_messages then
-      local fields = { searcher = index, module = module_name,
-        message = message_text(result[2], trace.options) }
+      local fields = { searcher = index, module = module_name }
+      add_message(fields, "message", result[2], trace.options)
       event(trace, "searcher-message", fields)
     end
     return unpack_values(result, 2, result.n)
