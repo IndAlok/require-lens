@@ -12,6 +12,14 @@
         let
           pkgs = import nixpkgs { inherit system; };
           lua = pkgs.lua5_4;
+          toolPath = pkgs.lib.makeBinPath [
+            pkgs.binutils
+            pkgs.coreutils
+            pkgs.gawk
+            pkgs.gnugrep
+            pkgs.gnused
+            pkgs.python3
+          ];
           fixture = pkgs.runCommand "require-lens-nix-fixture" { } ''
             mkdir -p "$out/lua"
             cat > "$out/lua/nix_root.lua" <<'LUA'
@@ -58,14 +66,8 @@
             postInstall = ''
               patchShebangs "$out/bin/require-lens"
               wrapProgram "$out/bin/require-lens" \
-                --set PATH ${pkgs.lib.makeBinPath [
-                  pkgs.binutils
-                  pkgs.coreutils
-                  pkgs.gawk
-                  pkgs.gnugrep
-                  pkgs.gnused
-                  pkgs.python3
-                ]}
+                --set PATH ${toolPath} \
+                --set REQUIRE_LENS_TOOL_PATH ${toolPath}
             '';
             doInstallCheck = true;
             nativeInstallCheckInputs = [ pkgs.python3 pkgs.lua5_4 ];
