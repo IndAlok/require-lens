@@ -13,6 +13,8 @@ local unpack_values = table.unpack or unpack
 local math_floor = math.floor
 local math_max = math.max
 local math_huge = math.huge
+local os_table = rawget_value(globals, "os")
+local os_clock = type_value(os_table) == "table" and rawget_value(os_table, "clock") or nil
 local string_sub = string.sub
 local string_gsub = string.gsub
 local string_byte = string.byte
@@ -1381,6 +1383,31 @@ end
 local active_trace
 local TRACE_STRING_LIMIT = 4096
 
+local function trace_clock()
+  if type_value(os_clock) ~= "function" then return nil end
+  local ok, value = protected_call(os_clock)
+  if not ok or type_value(value) ~= "number" or value ~= value
+    or value == math_huge or value == -math_huge then
+    return nil
+  end
+  return value
+end
+
+local function trace_duration(trace, started)
+  if started == nil then
+    return { duration_available = false, duration_clock = "unavailable" }
+  end
+  local finished = trace_clock()
+  if finished == nil or finished < started then
+    return { duration_available = false, duration_clock = "unavailable" }
+  end
+  return {
+    duration_available = true,
+    duration_clock = "process-cpu",
+    duration_seconds = finished - started,
+  }
+end
+
 local function return_description(results, offset)
   local first = results[offset]
   local value_type = type_value(first)
@@ -1418,6 +1445,7 @@ local function wrap_loader(trace, loader, index, module_name)
   wrapper = function(...)
     if not trace.active then return loader(...) end
     event(trace, "loader-start", { searcher = index, module = module_name })
+    local started = trace_clock()
     trace.depth = trace.depth + 1
     local result = pack(protected_call(loader, ...))
     trace.depth = trace.depth - 1
@@ -1427,14 +1455,21 @@ local function wrap_loader(trace, loader, index, module_name)
         module = module_name,
         error_type = type_value(result[2]),
       }
+      for key, value in next_value, trace_duration(trace, started) do
+        fields[key] = value
+      end
       fields.error_message = message_text(result[2], trace.options)
       event(trace, "loader-error", fields)
       raise(result[2], 0)
     end
-    event(trace, "loader-finish", {
+    local fields = {
       searcher = index, module = module_name,
       result_count = result.n - 1, result_type = type_value(result[2]),
-    })
+    }
+    for key, value in next_value, trace_duration(trace, started) do
+      fields[key] = value
+    end
+    event(trace, "loader-finish", fields)
     return unpack_values(result, 2, result.n)
   end
   return wrapper
@@ -1451,6 +1486,7 @@ local function wrap_searcher(trace, searcher, index, load_trace)
     local args = pack(...)
     local module_name = type_value(args[1]) == "string" and args[1] or nil
     event(trace, "searcher-start", { searcher = index, module = module_name })
+    local started = trace_clock()
     trace.depth = trace.depth + 1
     local result = pack(protected_call(searcher, unpack_values(args, 1, args.n)))
     trace.depth = trace.depth - 1
@@ -1459,15 +1495,22 @@ local function wrap_searcher(trace, searcher, index, load_trace)
         searcher = index, module = module_name,
         error_type = type_value(result[2]),
       }
+      for key, value in next_value, trace_duration(trace, started) do
+        fields[key] = value
+      end
       fields.error_message = message_text(result[2], trace.options)
       event(trace, "searcher-error", fields)
       raise(result[2], 0)
     end
     local outcome, result_type = return_description(result, 2)
-    event(trace, "searcher-result", {
+    local fields = {
       searcher = index, module = module_name,
       outcome = outcome, return_count = result.n - 1, return_type = result_type,
-    })
+    }
+    for key, value in next_value, trace_duration(trace, started) do
+      fields[key] = value
+    end
+    event(trace, "searcher-result", fields)
     if load_trace and outcome == "loader" then
       result[2] = wrap_loader(trace, result[2], index, module_name)
     end
@@ -1499,6 +1542,7 @@ local function begin_trace(mode, options)
     include_messages = field_options(options, "include_messages") == true,
     event_limit = event_limit,
     depth_limit = depth_limit,
+    timing_clock = type_value(os_clock) == "function" and "process-cpu" or "unavailable",
     events = json_array(),
     depth = 0,
     truncated = false,
@@ -1530,7 +1574,9 @@ local function begin_trace(mode, options)
       searchers, terminator, index_limit)
   end
   active_trace = trace
-  event(trace, "trace-start", { mode = mode, searchers = upto })
+  event(trace, "trace-start", {
+    mode = mode, searchers = upto, timing_clock = trace.timing_clock,
+  })
   return trace
 end
 
@@ -1546,6 +1592,7 @@ local function public_trace(trace)
     tail_scan_truncated = trace.tail_scan_truncated,
     event_limit = trace.event_limit,
     depth_limit = trace.depth_limit,
+    timing_clock = trace.timing_clock,
   }
 end
 

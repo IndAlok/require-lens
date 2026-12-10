@@ -41,6 +41,14 @@ names are omitted and mark the snapshot as truncated. Event strings are capped
 at 4,096 bytes. Error and miss text is omitted unless `include_messages = true`;
 custom messages can contain private data.
 
+Trace result and error events include `duration_seconds` when a usable
+`os.clock` reading is available. `duration_clock` identifies the measurement
+as `process-cpu`; it measures CPU time consumed by the process, not wall-clock
+latency, so time spent blocked on I/O is not represented. If the captured
+clock is unavailable or fails, events set `duration_available = false` and
+`duration_clock = "unavailable"`; timing failure does not replace a searcher
+or loader result or error. The library captures `os.clock` when loaded.
+
 Snapshot comparison defaults to 4,096 changes and examines at most 4,096 entries
 from each snapshot list. Both limits can be raised to 100,000. Its outcome is
 `identical`, `different`, or `incomplete`. An incomplete result means a source
@@ -105,7 +113,8 @@ bypass those slots, and a later table replacement can stop observation.
 application changes. Process termination, crashes, nonlocal exits, or code
 that deliberately retains or reinstalls wrappers can prevent restoration.
 Instrumentation also uses protected calls and can affect yield behavior and
-error stack details. It does not change the runtime's searcher order or swallow
+error stack details. Trace durations use process CPU time and do not estimate
+wall-clock latency. It does not change the runtime's searcher order or swallow
 searcher and loader errors. When the nesting limit is reached, deeper calls
 continue normally but are omitted from the trace.
 

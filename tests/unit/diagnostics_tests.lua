@@ -142,6 +142,24 @@ return function(T, eq)
       assert(has_event(report.events, "searcher-result"))
       assert(has_event(report.events, "loader-start"))
       assert(has_event(report.events, "loader-finish"))
+      eq(trace.timing_clock, "process-cpu")
+      local timed_searcher, timed_loader
+      for _, item in ipairs(report.events) do
+        if item.kind == "searcher-result" and item.module == module_name then
+          timed_searcher = item
+        elseif item.kind == "loader-finish" and item.module == module_name then
+          timed_loader = item
+        end
+      end
+      assert(timed_searcher ~= nil and timed_loader ~= nil)
+      eq(timed_searcher.duration_available, true)
+      eq(timed_searcher.duration_clock, "process-cpu")
+      assert(type(timed_searcher.duration_seconds) == "number"
+        and timed_searcher.duration_seconds >= 0)
+      eq(timed_loader.duration_available, true)
+      eq(timed_loader.duration_clock, "process-cpu")
+      assert(type(timed_loader.duration_seconds) == "number"
+        and timed_loader.duration_seconds >= 0)
     end)
   end)
 
@@ -543,6 +561,66 @@ return function(T, eq)
     end)
     rawset(debug_table, "getinfo", original)
     assert(ok, err)
+  end)
+
+  T.test("U52 trace timing failures do not change searcher or loader behavior", function()
+    local loader_error_name = module_name .. ".timing-error"
+    local os_table = rawget(_G, "os")
+    local original_clock = rawget(os_table, "clock")
+    local clock_calls = 0
+    rawset(os_table, "clock", function()
+      clock_calls = clock_calls + 1
+      error("synthetic timing failure")
+    end)
+    local unclocked = dofile(arg[1] .. "/src/diagnostics.lua")
+    rawset(os_table, "clock", original_clock)
+
+    with_package(function(ctx)
+      rawset(ctx.loaded, module_name, nil)
+      local loader_error = {}
+      rawset(ctx.searchers, 1, function(name)
+        if name == loader_error_name then
+          return function() error(loader_error, 0) end
+        end
+        return function()
+          rawset(ctx.loaded, module_name, "timing-still-loaded")
+          return "timing-still-loaded"
+        end
+      end)
+      local trace = assert(unclocked.enable_load_trace())
+      eq(trace.timing_clock, "process-cpu")
+      eq(require(module_name), "timing-still-loaded")
+      local report = unclocked.disable_trace()
+      local searcher_result, loader_finish
+      for _, item in ipairs(report.events) do
+        if item.kind == "searcher-result" and item.module == module_name then
+          searcher_result = item
+        elseif item.kind == "loader-finish" and item.module == module_name then
+          loader_finish = item
+        end
+      end
+      assert(searcher_result ~= nil and loader_finish ~= nil)
+      eq(searcher_result.duration_available, false)
+      eq(searcher_result.duration_clock, "unavailable")
+      eq(loader_finish.duration_available, false)
+      eq(loader_finish.duration_clock, "unavailable")
+      assert(clock_calls >= 2)
+      assert(unclocked.enable_load_trace())
+      local ok, failure = pcall(require, loader_error_name)
+      eq(ok, false)
+      eq(failure, loader_error)
+      local error_report = unclocked.disable_trace()
+      local loader_error_event
+      for _, item in ipairs(error_report.events) do
+        if item.kind == "loader-error" and item.module == loader_error_name then
+          loader_error_event = item
+        end
+      end
+      assert(loader_error_event ~= nil)
+      eq(loader_error_event.error_type, "table")
+      eq(loader_error_event.duration_available, false)
+      eq(loader_error_event.error_message, nil)
+    end, { module_name, loader_error_name })
   end)
 
   T.test("U32 adapter registration and listing are passive and bounded", function()
