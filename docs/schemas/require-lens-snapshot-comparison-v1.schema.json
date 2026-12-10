@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/IndAlok/require-lens/blob/main/docs/schemas/require-lens-snapshot-comparison-v1.schema.json",
+  "title": "Require Lens snapshot comparison v1",
+  "description": "Comparison of two bounded cooperative snapshot v1 files. Changed string values are omitted by the CLI; runtime identities are summarized separately and replaced when redaction is enabled.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "operation",
+    "outcome",
+    "changes",
+    "truncated",
+    "values_included",
+    "limits"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "operation": { "const": "compare-snapshots" },
+    "outcome": { "enum": ["identical", "different", "incomplete"] },
+    "left_runtime": { "type": "string", "maxLength": 256 },
+    "right_runtime": { "type": "string", "maxLength": 256 },
+    "changes": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "state", "value_type", "truthy"],
+            "properties": {
+              "path": { "type": "string", "maxLength": 1048576 },
+              "state": { "enum": ["added", "removed"] },
+              "value_type": {
+                "enum": ["nil", "string", "number", "boolean", "table", "function", "userdata", "thread"]
+              },
+              "truthy": { "type": "boolean" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "state", "before_type", "after_type"],
+            "properties": {
+              "path": { "type": "string", "maxLength": 1048576 },
+              "state": { "enum": ["added", "removed", "changed"] },
+              "before_type": {
+                "enum": ["nil", "string", "number", "boolean", "table", "function", "userdata", "thread"]
+              },
+              "after_type": {
+                "enum": ["nil", "string", "number", "boolean", "table", "function", "userdata", "thread"]
+              },
+              "before_length": { "type": "integer", "minimum": 0 },
+              "after_length": { "type": "integer", "minimum": 0 },
+              "before": { "type": ["boolean", "number"] },
+              "after": { "type": ["boolean", "number"] }
+            }
+          }
+        ]
+      }
+    },
+    "truncated": { "type": "boolean" },
+    "values_included": { "const": false },
+    "redacted": { "const": true },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entry_limit", "change_limit", "truncated"],
+      "properties": {
+        "entry_limit": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "change_limit": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "truncated": { "type": "boolean" }
+      }
+    }
+  }
+}

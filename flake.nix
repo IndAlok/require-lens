@@ -110,6 +110,38 @@
               assert graph["complete"] is False
               assert not pathlib.Path(marker_path).exists()
               PYTHON
+              cat > "$TMPDIR/export-snapshot.lua" <<'LUA'
+              local rl = dofile(arg[1])
+              io.write(assert(rl.snapshot_json()))
+              LUA
+              ${lua}/bin/lua -- "$TMPDIR/export-snapshot.lua" \
+                "$out/share/require-lens/diagnostics.lua" > "$TMPDIR/before.json"
+              python3 - "$TMPDIR/before.json" "$TMPDIR/after.json" <<'PYTHON'
+              import json
+              import sys
+
+              with open(sys.argv[1], encoding="utf-8") as source:
+                  snapshot = json.load(source)
+              snapshot["package"]["path"] += ";nix-check/?.lua"
+              with open(sys.argv[2], "w", encoding="utf-8") as output:
+                  json.dump(snapshot, output)
+              PYTHON
+              LUA_INIT="local f=assert(io.open('$TMPDIR/init-ran','w')); f:close()" \
+                "$out/bin/require-lens" --lua ${lua}/bin/lua \
+                  --compare-snapshots "$TMPDIR/before.json" "$TMPDIR/after.json" \
+                  --format json --redact > "$TMPDIR/comparison.json" || status=$?
+              test "${status:-0}" -eq 1
+              python3 - "$TMPDIR/comparison.json" <<'PYTHON'
+              import json
+              import pathlib
+              import sys
+
+              report = json.loads(pathlib.Path(sys.argv[1]).read_text())
+              assert report["operation"] == "compare-snapshots"
+              assert report["outcome"] == "different"
+              assert report["redacted"] is True
+              PYTHON
+              test ! -e "$TMPDIR/init-ran"
               python3 "$src/tests/luarocks/test_luarocks.py" \
                 --lua ${lua}/bin/lua \
                 --luarocks ${luarocks}/bin/luarocks \

@@ -11,6 +11,7 @@ rm -rf -- dist
 stage="$repo/dist/stage/$name"
 mkdir -p "$stage/bin" "$stage/share/require-lens" "$stage/docs" "$stage/examples"
 cp bin/require-lens "$stage/bin/require-lens"
+cp bin/require-lens.py "$stage/bin/require-lens.py"
 cp build/require-lens.lua "$stage/share/require-lens/require-lens.lua"
 cp src/diagnostics.lua "$stage/share/require-lens/diagnostics.lua"
 cp src/compile-probe.lua "$stage/share/require-lens/compile-probe.lua"

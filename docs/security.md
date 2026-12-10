@@ -21,6 +21,17 @@ point the CLI at a malicious interpreter. Filesystem state can change while an
 inspection is in progress, and static native parsing cannot establish every
 dynamic-loader decision.
 
+`--compare-snapshots` invokes the selected interpreter to run the trusted
+Require Lens comparison helper. It accepts only bounded regular files and
+does not execute snapshot contents, target modules, searchers or preload
+loaders. Lua startup hooks are removed for that operation. The interpreter,
+its linked runtime and platform dynamic-loader environment remain trusted. The
+Linux shell launcher starts its Python helper with `-I -S`; direct invocation
+of `require-lens.py` trusts that Python interpreter's startup environment. The
+operation bounds each input to 8 MiB, runtime to 10 seconds, stdout to 8 MiB
+and stderr to 64 KiB. Timeouts and output overflow terminate the child process
+group on POSIX systems; Windows terminates the child process.
+
 ## Live API
 
 `docs/library-api.md` describes the cooperative Lua API. Snapshotting reads

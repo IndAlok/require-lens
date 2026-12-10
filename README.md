@@ -31,6 +31,21 @@ explicitly enabled. Tracing executes the application's callbacks in that
 process; the default CLI does not. See the [library API](docs/library-api.md)
 and [snapshot schema](docs/schemas/require-lens-snapshot-v1.schema.json).
 
+Compare two saved snapshots with the portable CLI:
+
+```sh
+require-lens --lua /absolute/path/to/lua \
+  --compare-snapshots before.json after.json --format json --redact
+```
+
+The command invokes the selected interpreter only to run Require Lens's
+snapshot parser. It does not invoke snapshot searchers, loaders or module code.
+Inputs are regular files capped at 8 MiB each. Exit codes are `0` for
+identical, `1` for different, `2` for invalid input or tool error, and `3` when
+the comparison is incomplete. The helper has a 10-second timeout, an 8 MiB
+stdout cap and a 64 KiB stderr cap. See the
+[comparison schema](docs/schemas/require-lens-snapshot-comparison-v1.schema.json).
+
 For static source dependencies, `--dependency-graph` resolves direct literal
 calls; `--dependency-graph-depth 1|2|3` opts into bounded recursive source
 scanning and emits report schema v4. Both modes compile source without invoking

@@ -47,6 +47,7 @@ grep -q '"outcome": "located"' "$work/out.json"
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v3.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v4.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-v1.schema.json" ]]
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-comparison-v1.schema.json" ]]
 
 cat > "$work/snapshot.lua" <<'LUA'
 local rl = dofile(arg[1])
@@ -59,6 +60,35 @@ LUA
 env -i LC_ALL=C PATH="/usr/bin:/bin" "$lua54" "$work/snapshot.lua" \
   "$prefix/share/require-lens/diagnostics.lua" > "$work/snapshot.json"
 grep -q '"observation":"cooperative-live"' "$work/snapshot.json"
+
+python3 - "$work/snapshot.json" "$work/snapshot-changed.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    snapshot = json.load(source)
+snapshot["package"]["path"] += ";release-check/?.lua"
+with open(sys.argv[2], "w", encoding="utf-8") as output:
+    json.dump(snapshot, output)
+PY
+set +e
+(cd "$work/other cwd" && env -i LC_ALL=C PATH="$prefix/bin:/usr/bin:/bin" \
+  require-lens --lua "$lua54" --compare-snapshots "$work/snapshot.json" \
+  "$work/snapshot-changed.json" --format json --redact > "$work/comparison.json")
+comparison_status=$?
+set -e
+[[ "$comparison_status" -eq 1 ]]
+grep -q '"outcome":"different"' "$work/comparison.json"
+grep -q '"redacted":true' "$work/comparison.json"
+set +e
+env -i LC_ALL=C PATH="/usr/bin:/bin" python3 "$prefix/bin/require-lens.py" \
+  --lua "$lua54" --compare-snapshots "$work/snapshot.json" \
+  "$work/snapshot-changed.json" --format json --redact > "$work/comparison-python.json"
+python_comparison_status=$?
+set -e
+[[ "$python_comparison_status" -eq 1 ]]
+grep -q '"outcome":"different"' "$work/comparison-python.json"
+grep -q '"redacted":true' "$work/comparison-python.json"
 
 # Run acceptance cases through the installed launcher from a different cwd.
 (
@@ -79,4 +109,5 @@ make -C "$release_dir" uninstall PREFIX="$prefix" >/dev/null
 [[ ! -e "$prefix/share/doc/require-lens/examples/adapters/neovim.lua" ]]
 [[ ! -e "$prefix/share/require-lens/compile-probe.lua" ]]
 [[ ! -e "$prefix/share/require-lens/source-deps.lua" ]]
+[[ ! -e "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-comparison-v1.schema.json" ]]
 printf 'verify-release: PASS\n'

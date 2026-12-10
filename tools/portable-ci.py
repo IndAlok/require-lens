@@ -134,6 +134,9 @@ def build_lua(version, tmp):
 def smoke(lua, extracted, tmp):
     launcher = extracted / "bin/require-lens.py"
     diagnostics = extracted / "share/require-lens/diagnostics.lua"
+    comparison_schema = extracted / "docs/schemas/require-lens-snapshot-comparison-v1.schema.json"
+    if not comparison_schema.is_file():
+        raise ValueError("portable archive is missing the snapshot comparison schema")
     adapter = extracted / "examples/adapters/fennel_cache.lua"
     neovim_adapter = extracted / "examples/adapters/neovim.lua"
     if not neovim_adapter.is_file():
@@ -241,6 +244,50 @@ def smoke(lua, extracted, tmp):
     assert not marker.exists()
     assert scan("math", 0)["selected"]["stage"] == "loaded"
     assert scan("absent", 1)["selected"] is None
+
+    snapshot_helper = tmp / "export-snapshot.lua"
+    snapshot_helper.write_text(
+        'local api = dofile(arg[1])\n'
+        'io.write(assert(api.snapshot_json()))\n', encoding="utf-8")
+    snapshot_bytes = subprocess.check_output(
+        [str(lua), "--", str(snapshot_helper), str(diagnostics)],
+        cwd=cwd, env=diagnostic_env, timeout=15)
+    left_snapshot = tmp / "before snapshot.json"
+    right_snapshot = tmp / "after snapshot.json"
+    left_snapshot.write_bytes(snapshot_bytes)
+    right_state = json.loads(snapshot_bytes.decode("utf-8"))
+    right_state["package"]["path"] += ";portable-ci/?.lua"
+    right_state["package"]["loaded"].append({
+        "name": "portable_ci_private_module", "value_type": "table", "truthy": True,
+    })
+    right_snapshot.write_text(json.dumps(right_state), encoding="utf-8")
+    compare_marker = tmp / "COMPARE-INIT-RAN"
+    compare_env = dict(env)
+    compare_env["LUA_INIT"] = 'local f=assert(io.open("%s","w")); f:close()' % compare_marker
+    compared = subprocess.run(
+        [sys.executable, str(launcher), "--lua", str(lua), "--compare-snapshots",
+         str(left_snapshot), str(right_snapshot), "--format", "json", "--redact"],
+        cwd=cwd, env=compare_env, capture_output=True, timeout=20)
+    assert compared.returncode == 1, (compared.stdout, compared.stderr)
+    comparison = json.loads(compared.stdout.decode("utf-8"))
+    assert comparison["outcome"] == "different"
+    assert comparison["redacted"] is True
+    assert "portable_ci_private_module" not in compared.stdout.decode("utf-8")
+    assert not compare_marker.exists(), "snapshot comparison executed LUA_INIT"
+    if os.name == "posix":
+        shell_env = dict(compare_env)
+        shell_env["PATH"] = (str(Path(sys.executable).parent) + os.pathsep
+                             + shell_env.get("PATH", ""))
+        shell_comparison = subprocess.run(
+            [str(ROOT / "bin/require-lens"), "--lua", str(lua),
+             "--compare-snapshots", str(left_snapshot), str(right_snapshot),
+             "--format", "json", "--redact"],
+            cwd=cwd, env=shell_env, capture_output=True, timeout=20)
+        assert shell_comparison.returncode == 1, (
+            shell_comparison.stdout, shell_comparison.stderr)
+        shell_report = json.loads(shell_comparison.stdout.decode("utf-8"))
+        assert shell_report["redacted"] is True
+        assert not compare_marker.exists(), "shell comparison executed LUA_INIT"
 
     safe_marker = cwd / "SOURCE-RAN"
     (first / "source_safe.lua").write_text(
@@ -417,7 +464,7 @@ def smoke(lua, extracted, tmp):
     if not WINDOWS:
         os.mkfifo(cwd / "fifo.dll")
         assert scan("fifo", 3)["selected"] is None
-    print("Portable archive passed require, shadowing, init, source, bytecode, and native checks.")
+    print("Portable archive passed require, snapshot comparison, source, bytecode, and native checks.")
 
 
 def pack(output, bundle=None):

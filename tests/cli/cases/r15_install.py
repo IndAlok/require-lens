@@ -49,6 +49,16 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     proc = make("install", cwd=REPO, prefix=prefix)
     assert proc.returncode == 0, proc.stderr.decode()
     assert (prefix / "bin/require-lens").is_file()
+    installed_python = prefix / "bin/require-lens.py"
+    assert installed_python.is_file()
+    assert installed_python.read_bytes() == (REPO / "bin/require-lens.py").read_bytes()
+    version_result = subprocess.run(
+        ["python3", str(installed_python), "--version"], cwd=str(tmp),
+        env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert version_result.returncode == 0
+    assert version_result.stdout.strip() == b"require-lens " + (
+        (REPO / "VERSION").read_bytes().strip())
     assert (prefix / "share/require-lens/require-lens.lua").is_file()
     assert (prefix / "share/require-lens/diagnostics.lua").is_file()
     assert (prefix / "share/require-lens/compile-probe.lua").is_file()
@@ -81,11 +91,14 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
                            "require-lens-report-v4.schema.json")
     installed_snapshot_schema = (prefix / "share/doc/require-lens/docs/schemas/"
                                  "require-lens-snapshot-v1.schema.json")
+    installed_comparison_schema = (prefix / "share/doc/require-lens/docs/schemas/"
+                                   "require-lens-snapshot-comparison-v1.schema.json")
     assert installed_schema.is_file()
     assert installed_schema_v2.is_file()
     assert installed_schema_v3.is_file()
     assert installed_schema_v4.is_file()
     assert installed_snapshot_schema.is_file()
+    assert installed_comparison_schema.is_file()
     assert ((prefix / "share/require-lens/diagnostics.lua").read_bytes()
             == (REPO / "src/diagnostics.lua").read_bytes())
     assert (prefix / "share/require-lens/install-manifest.txt").is_file()
@@ -113,6 +126,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert proc.returncode == 0, proc.stderr.decode()
     assert decoy.exists() and foreign.read_text() == "existing file\n"
     assert not (prefix / "bin/require-lens").exists()
+    assert not installed_python.exists()
     assert not (prefix / "share/require-lens/require-lens.lua").exists()
     assert not (prefix / "share/require-lens/diagnostics.lua").exists()
     assert not (prefix / "share/require-lens/compile-probe.lua").exists()
@@ -125,6 +139,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert not installed_schema_v2.exists()
     assert not installed_schema_v3.exists()
     assert not installed_schema_v4.exists()
+    assert not installed_comparison_schema.exists()
     subcases.append({"id": "R15.source", "status": "pass",
                      "detail": "source install, independence, uninstall"})
 
@@ -135,6 +150,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     with tarfile.open(dist / f"{release_name}.tar.gz") as archive:
         archive.extractall(tmp / "unpacked")
     release_dir = tmp / "unpacked" / release_name
+    assert (release_dir / "bin/require-lens.py").is_file()
     tar_prefix = tmp / "tar prefix with space"
     proc = make("install", cwd=release_dir, prefix=tar_prefix)
     assert proc.returncode == 0, proc.stderr.decode()
@@ -152,6 +168,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert (release_dir / "docs/schemas/require-lens-report-v3.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-report-v4.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-snapshot-v1.schema.json").is_file()
+    assert (release_dir / "docs/schemas/require-lens-snapshot-comparison-v1.schema.json").is_file()
     assert (release_dir / "share/require-lens/diagnostics.lua").is_file()
     assert (release_dir / "share/require-lens/compile-probe.lua").is_file()
     assert (release_dir / "share/require-lens/source-deps.lua").is_file()

@@ -18,6 +18,7 @@ SCHEMA_V2 = REPO / "docs" / "schemas" / "require-lens-report-v2.schema.json"
 SCHEMA_V3 = REPO / "docs" / "schemas" / "require-lens-report-v3.schema.json"
 SCHEMA_V4 = REPO / "docs" / "schemas" / "require-lens-report-v4.schema.json"
 SNAPSHOT_SCHEMA = REPO / "docs" / "schemas" / "require-lens-snapshot-v1.schema.json"
+COMPARISON_SCHEMA = REPO / "docs" / "schemas" / "require-lens-snapshot-comparison-v1.schema.json"
 LAUNCHERS = (REPO / "bin" / "require-lens", REPO / "bin" / "require-lens.py")
 
 
@@ -103,6 +104,26 @@ def run_snapshot(lua: Path, cwd: Path) -> dict:
         raise AssertionError("snapshot exporter did not emit valid UTF-8 JSON") from error
 
 
+def run_snapshot_comparison(launcher: Path, lua: Path, left: Path, right: Path,
+                            cwd: Path, redact: bool = False):
+    command = [str(launcher), "--lua", str(lua), "--format", "json",
+               "--compare-snapshots", str(left), str(right)]
+    if launcher.suffix == ".py":
+        command.insert(0, sys.executable)
+    if redact:
+        command.append("--redact")
+    process = subprocess.run(
+        command, cwd=str(cwd), env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False)
+    if process.stderr:
+        raise AssertionError(process.stderr.decode("utf-8", "replace"))
+    try:
+        report = json.loads(process.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise AssertionError("snapshot comparison did not emit valid UTF-8 JSON") from error
+    return process.returncode, report, process.stdout
+
+
 def check_snapshot_schema(validator: Draft202012Validator, snapshot: dict) -> None:
     validate(validator, snapshot, "cooperative snapshot")
     invalid = []
@@ -120,6 +141,54 @@ def check_snapshot_schema(validator: Draft202012Validator, snapshot: dict) -> No
     for label, document in invalid:
         if validator.is_valid(document):
             raise AssertionError("snapshot schema accepted %s" % label)
+
+
+def check_invalid_comparison_documents(validator: Draft202012Validator,
+                                       report: dict) -> None:
+    invalid = []
+    wrong_operation = json.loads(json.dumps(report))
+    wrong_operation["operation"] = "load"
+    invalid.append(("wrong comparison operation", wrong_operation))
+    included = json.loads(json.dumps(report))
+    included["values_included"] = True
+    invalid.append(("unredacted string values in CLI output", included))
+    unknown = json.loads(json.dumps(report))
+    unknown["unexpected"] = True
+    invalid.append(("unknown comparison field", unknown))
+    for label, document in invalid:
+        if validator.is_valid(document):
+            raise AssertionError("comparison schema accepted %s" % label)
+
+
+def check_snapshot_comparisons(validator: Draft202012Validator,
+                               launcher: Path, lua: Path, root: Path,
+                               snapshot: dict, launcher_name: str) -> int:
+    left = root / "snapshot-left.json"
+    right = root / "snapshot-right.json"
+    left.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    changed = json.loads(json.dumps(snapshot))
+    changed["package"]["path"] = changed["package"].get("path", "") + ";private/?.lua"
+    changed["package"]["loaded"].append(
+        {"name": "schema_private_module", "value_type": "table", "truthy": True})
+    right.write_text(json.dumps(changed, ensure_ascii=False), encoding="utf-8")
+
+    status, report, output = run_snapshot_comparison(launcher, lua, left, right, root)
+    if status != 1 or report.get("outcome") != "different":
+        raise AssertionError("snapshot comparison via %s did not report differences" % launcher_name)
+    validate(validator, report, "snapshot comparison via %s" % launcher_name)
+    encoded = output.decode("utf-8")
+    if "private/?.lua" in encoded or report.get("values_included") is not False:
+        raise AssertionError("snapshot comparison exposed path values")
+    check_invalid_comparison_documents(validator, report)
+
+    status, redacted, redacted_output = run_snapshot_comparison(
+        launcher, lua, left, right, root, redact=True)
+    if status != 1 or redacted.get("redacted") is not True:
+        raise AssertionError("redacted snapshot comparison via %s failed" % launcher_name)
+    validate(validator, redacted, "redacted snapshot comparison via %s" % launcher_name)
+    if b"schema_private_module" in redacted_output:
+        raise AssertionError("redacted snapshot comparison retained a module name")
+    return 2
 
 
 def validate_graph_invariants(report: dict) -> None:
@@ -238,16 +307,19 @@ def main() -> int:
     schema_v3 = json.loads(SCHEMA_V3.read_text(encoding="utf-8"))
     schema_v4 = json.loads(SCHEMA_V4.read_text(encoding="utf-8"))
     snapshot_schema = json.loads(SNAPSHOT_SCHEMA.read_text(encoding="utf-8"))
+    comparison_schema = json.loads(COMPARISON_SCHEMA.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema_v1)
     Draft202012Validator.check_schema(schema_v2)
     Draft202012Validator.check_schema(schema_v3)
     Draft202012Validator.check_schema(schema_v4)
     Draft202012Validator.check_schema(snapshot_schema)
+    Draft202012Validator.check_schema(comparison_schema)
     validator = Draft202012Validator(schema_v1)
     validator_v2 = Draft202012Validator(schema_v2)
     validator_v3 = Draft202012Validator(schema_v3)
     validator_v4 = Draft202012Validator(schema_v4)
     snapshot_validator = Draft202012Validator(snapshot_schema)
+    comparison_validator = Draft202012Validator(comparison_schema)
     passed = 0
     with tempfile.TemporaryDirectory(prefix="require-lens-schema-") as temp:
         root = Path(temp)
@@ -264,12 +336,16 @@ def main() -> int:
         empty_lua = str(empty / "?.lua")
         empty_c = str(empty / "?.so")
 
-        check_snapshot_schema(snapshot_validator, run_snapshot(args.lua, root))
+        snapshot = run_snapshot(args.lua, root)
+        check_snapshot_schema(snapshot_validator, snapshot)
         passed += 4
 
         for launcher_index, launcher in enumerate(LAUNCHERS):
             if not launcher.is_file():
                 raise AssertionError("missing launcher: %s" % launcher)
+            passed += check_snapshot_comparisons(
+                comparison_validator, launcher, args.lua, root,
+                snapshot, launcher.name)
             cases = [
                 ("loaded module", "math", empty_lua, empty_c, False, 0),
                 ("missing module", "schema_missing", empty_lua, empty_c, False, 1),

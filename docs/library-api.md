@@ -68,6 +68,19 @@ local before = assert(rl.snapshot_json())
 local comparison = assert(rl.compare_snapshot_json(before, other_snapshot_json))
 ```
 
+The CLI can compare two saved files with
+`require-lens --lua /absolute/path/to/lua --compare-snapshots left.json right.json`.
+It reads regular files up to 8 MiB, suppresses `LUA_INIT*`, and runs the
+selected trusted interpreter with Require Lens's own comparison helper. It
+does not execute data from the snapshots, target modules, searchers or preload
+loaders. It limits each input to 8 MiB, the subprocess to 10 seconds and output
+to 8 MiB. The CLI omits changed string values by default; `--redact` also
+replaces loaded and preload module names in difference paths and masks runtime
+identity strings. Exit codes are `0` identical, `1` different, `2` invalid
+input or tool error, and `3` incomplete.
+The machine-readable result follows
+[`require-lens-snapshot-comparison-v1.schema.json`](schemas/require-lens-snapshot-comparison-v1.schema.json).
+
 The library does not read or write snapshot files. The JSON format is defined
 by [`require-lens-snapshot-v1.schema.json`](schemas/require-lens-snapshot-v1.schema.json).
 Schema v1 is closed; any shape change requires a new schema version. Unknown

@@ -35,6 +35,17 @@ Schema v1 is closed: adding or removing a field, changing a field's meaning, or
 adding an enum value requires a new `schema_version` and schema document. This
 lets consumers reject unknown report shapes rather than silently misread them.
 
+## Snapshot comparison schema
+
+The CLI's `--compare-snapshots LEFT RIGHT` operation emits a separate
+[`snapshot comparison v1 schema`](schemas/require-lens-snapshot-comparison-v1.schema.json).
+It reports changed JSON Pointer paths and value types without including changed
+string values. Loaded and preload module names remain visible unless `--redact`
+is used; redaction also replaces the observed runtime identity strings.
+Outcomes are `identical`, `different`, or `incomplete`; the command
+uses exit codes 0, 1, and 3 respectively, while invalid input or tool errors
+exit 2. This schema does not change the existing static module report schemas.
+
 ## Schema v2: optional source evidence
 
 Schema v1 remains the default. Passing `--source-dependencies` selects schema

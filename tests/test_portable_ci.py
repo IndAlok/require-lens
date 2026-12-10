@@ -1,12 +1,16 @@
 """Security regression tests for the source archive extractor used in CI."""
 import io
 import importlib.util
+import os
 import random
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,6 +114,8 @@ class PortablePackageTests(unittest.TestCase):
                 schema_v3 = root + "/docs/schemas/require-lens-report-v3.schema.json"
                 schema_v4 = root + "/docs/schemas/require-lens-report-v4.schema.json"
                 snapshot_schema = root + "/docs/schemas/require-lens-snapshot-v1.schema.json"
+                comparison_schema = (root + "/docs/schemas/"
+                                     "require-lens-snapshot-comparison-v1.schema.json")
                 readme = root + "/docs/report-schema.md"
                 adapter = root + "/examples/adapters/fennel_cache.lua"
                 luarocks_adapter = root + "/examples/adapters/luarocks_loader.lua"
@@ -122,6 +128,7 @@ class PortablePackageTests(unittest.TestCase):
                 self.assertIn(schema_v3, names)
                 self.assertIn(schema_v4, names)
                 self.assertIn(snapshot_schema, names)
+                self.assertIn(comparison_schema, names)
                 self.assertIn(readme, names)
                 self.assertIn(adapter, names)
                 self.assertIn(luarocks_adapter, names)
@@ -163,6 +170,150 @@ class CompileProbeProtocolTests(unittest.TestCase):
                 response, error = portable_launcher.decode_compile_response(output)
                 self.assertIsNone(response)
                 self.assertIsInstance(error, str)
+
+
+class SnapshotInputTests(unittest.TestCase):
+    def test_version_lookup_is_bounded_and_skips_special_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            share = root / "share/require-lens"
+            share.mkdir(parents=True)
+            (share / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            self.assertEqual(portable_launcher.read_install_version(root), "1.0.0")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(root / "VERSION")
+                self.assertEqual(portable_launcher.read_install_version(root), "1.0.0")
+
+    def test_lua_init_names_are_removed_case_insensitively(self):
+        for name in ("LUA_INIT", "lua_init", "Lua_Init_5_4", "lua_init_5_9"):
+            with self.subTest(name=name):
+                self.assertTrue(portable_launcher.is_lua_init_name(name))
+        for name in ("LUA_INITIAL", "LUA_INIT_5_10", "NOT_LUA_INIT"):
+            with self.subTest(name=name):
+                self.assertFalse(portable_launcher.is_lua_init_name(name))
+
+    def test_regular_snapshot_input_is_bounded_and_fifo_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            snapshot = root / "snapshot.json"
+            snapshot.write_bytes(b"{}")
+            self.assertEqual(portable_launcher.read_snapshot(snapshot), b"{}")
+            oversized = root / "oversized.json"
+            with oversized.open("wb") as output:
+                output.truncate(portable_launcher.SNAPSHOT_LIMIT + 1)
+            with self.assertRaisesRegex(ValueError, "8 MiB"):
+                portable_launcher.read_snapshot(oversized)
+            if hasattr(os, "mkfifo"):
+                fifo = root / "snapshot.fifo"
+                os.mkfifo(fifo)
+                with self.assertRaisesRegex(ValueError, "cannot read snapshot"):
+                    portable_launcher.read_snapshot(fifo)
+                raced = root / "snapshot-raced.json"
+                raced.write_bytes(b"{}")
+                replacement = root / "replacement.fifo"
+                os.mkfifo(replacement)
+                real_open = os.open
+
+                def replace_after_stat(path, flags, *args, **kwargs):
+                    if os.fspath(path) == str(raced):
+                        raced.unlink()
+                        replacement.replace(raced)
+                    return real_open(path, flags, *args, **kwargs)
+
+                with patch.object(portable_launcher.os, "open", side_effect=replace_after_stat):
+                    with self.assertRaisesRegex(ValueError, "cannot read snapshot"):
+                        portable_launcher.read_snapshot(raced)
+
+    def test_snapshot_comparison_protocol_rejects_inconsistent_or_sensitive_values(self):
+        report = {
+            "schema_version": 1,
+            "operation": "compare-snapshots",
+            "outcome": "different",
+            "changes": [{
+                "path": "/package/path", "state": "changed",
+                "before_type": "string", "after_type": "string",
+                "before_length": 1, "after_length": 2,
+            }],
+            "truncated": False,
+            "values_included": False,
+            "limits": {"entry_limit": 4096, "change_limit": 4096,
+                       "truncated": False},
+        }
+        self.assertTrue(portable_launcher.valid_snapshot_comparison(report))
+        invalid = []
+        invalid.append({**report, "schema_version": True})
+        invalid.append({**report, "values_included": True})
+        invalid.append({**report, "outcome": "identical"})
+        invalid.append({**report, "changes": [{
+            **report["changes"][0], "before": "private value",
+        }]})
+        invalid.append({**report, "changes": [{
+            **report["changes"][0], "before": None,
+        }]})
+        invalid.append({**report, "left_runtime": "\ud800"})
+        for candidate in invalid:
+            with self.subTest(candidate=candidate):
+                self.assertFalse(portable_launcher.valid_snapshot_comparison(candidate))
+
+    def test_bounded_subprocess_output_timeout_and_exit_race(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = os.environ.copy()
+            overflow = [sys.executable, "-c", "import sys; sys.stdout.write('x' * 2000000)"]
+            with self.assertRaisesRegex(ValueError, "output limit"):
+                portable_launcher.run_bounded_process(
+                    overflow, root, env, 3, 1024, 1024)
+            hanging = [sys.executable, "-c", "import time; time.sleep(10)"]
+            started = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "0.1 second limit"):
+                portable_launcher.run_bounded_process(
+                    hanging, root, env, 0.1, 1024, 1024)
+            self.assertLess(time.monotonic() - started, 3)
+            class InterruptingTime:
+                calls = 0
+
+                @staticmethod
+                def monotonic():
+                    InterruptingTime.calls += 1
+                    if InterruptingTime.calls == 2:
+                        raise KeyboardInterrupt
+                    return time.monotonic()
+
+            with patch.object(portable_launcher, "time", InterruptingTime):
+                with self.assertRaises(KeyboardInterrupt):
+                    portable_launcher.run_bounded_process(
+                        hanging, root, env, 10, 1024, 1024)
+            real_start = portable_launcher.threading.Thread.start
+            starts = 0
+
+            def interrupt_second_reader(thread):
+                nonlocal starts
+                starts += 1
+                if starts == 2:
+                    raise KeyboardInterrupt
+                return real_start(thread)
+
+            with patch.object(portable_launcher.threading.Thread, "start",
+                              interrupt_second_reader):
+                with self.assertRaises(KeyboardInterrupt):
+                    portable_launcher.run_bounded_process(
+                        hanging, root, env, 10, 1024, 1024)
+            if os.name == "posix":
+                marker = root / "orphan-ran"
+                child_code = "import time; time.sleep(0.5); open(%r, 'w').close()" % str(marker)
+                parent_code = (
+                    "import subprocess,sys,time; "
+                    "child=subprocess.Popen([sys.executable,'-c',%r]); time.sleep(10)"
+                    % child_code)
+                with self.assertRaisesRegex(ValueError, "0.1 second limit"):
+                    portable_launcher.run_bounded_process(
+                        [sys.executable, "-c", parent_code], root, env, 0.1, 1024, 1024)
+                time.sleep(0.6)
+                self.assertFalse(marker.exists(), "timeout left the child process alive")
+            with subprocess.Popen([sys.executable, "-c", "pass"],
+                                  start_new_session=(os.name == "posix")) as child:
+                child.wait(timeout=3)
+                portable_launcher.terminate_process_group(child)
 
 
 class NativeHeaderFuzzTests(unittest.TestCase):

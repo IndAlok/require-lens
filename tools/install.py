@@ -14,7 +14,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "share/require-lens/install-manifest.txt"
 BASE_FILES = {
-    "bin/require-lens", "share/require-lens/require-lens.lua", "share/require-lens/VERSION",
+    "bin/require-lens", "bin/require-lens.py",
+    "share/require-lens/require-lens.lua", "share/require-lens/VERSION",
     "share/require-lens/diagnostics.lua", "share/require-lens/compile-probe.lua",
     "share/require-lens/source-deps.lua",
     *("share/doc/require-lens/" + name for name in
@@ -102,6 +103,7 @@ def source_files():
         raise ValueError("source dependency scanner is missing from the package")
     sources = {
         "bin/require-lens": ROOT / "bin/require-lens",
+        "bin/require-lens.py": ROOT / "bin/require-lens.py",
         "share/require-lens/VERSION": ROOT / "VERSION",
         "share/require-lens/require-lens.lua": bundle,
         "share/require-lens/diagnostics.lua": diagnostics,
