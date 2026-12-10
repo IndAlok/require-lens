@@ -231,7 +231,7 @@ T.test("U29 bounded ELF dynamic metadata parsing", function()
   assert(note:find("DT_NEEDED", 1, true))
   assert(note:find("liblensdep.so.1", 1, true))
   assert(note:find("DT_RUNPATH", 1, true))
-  assert(note:find("dependency paths are not resolved", 1, true))
+  assert(note:find("full loader resolution is not established", 1, true))
 
   local bracket_name = elf.parse_dynamic({ ok = true, status = 0,
     output = "Dynamic section at offset 0x0 contains 1 entries:\n"
@@ -278,6 +278,54 @@ T.test("U29 bounded ELF dynamic metadata parsing", function()
     output = string.rep("E", 10000) })
   eq(oversized_error.ok, false)
   assert(#oversized_error.reason < 600)
+end)
+
+T.test("U59 embedded ELF dependency candidates preserve uncertainty", function()
+  local analysis = elf.embedded_dependency_candidates({
+    ok = true,
+    needed = { "libone.so", "/opt/private/libdirect.so", "libplatform.so" },
+    rpath = { "/old/path" },
+    runpath = { "$ORIGIN/private:/usr/lib:$PLATFORM/lib:relative" },
+  }, "/opt/app/modules/demo.so")
+  eq(analysis.ok, true)
+  eq(analysis.search_tag, "DT_RUNPATH")
+  eq(#analysis.dependencies, 3)
+  eq(analysis.dependencies[1].candidate_paths[1], "/opt/app/modules/private/libone.so")
+  eq(analysis.dependencies[1].candidate_paths[2], "/usr/lib/libone.so")
+  eq(analysis.dependencies[2].candidate_paths[1], "/opt/private/libdirect.so")
+  eq(analysis.dependencies[3].candidate_paths[1], "/opt/app/modules/private/libplatform.so")
+  assert(#analysis.limitations >= 2)
+
+  local relative = elf.embedded_dependency_candidates({
+    ok = true, needed = { "libcwd.so" }, rpath = { "" }, runpath = {},
+  }, "relative/module.so")
+  eq(relative.search_tag, "DT_RPATH")
+  eq(#relative.dependencies[1].candidate_paths, 0)
+  assert(relative.dependencies[1].reason:find("no absolute embedded", 1, true))
+  assert(#relative.limitations > 0)
+
+  local empty_path = elf.parse_dynamic({ ok = true, status = 0, output = table.concat({
+    "Dynamic section at offset 0x0 contains 1 entries:",
+    " 0x000000000000000f (RPATH) Library rpath: []",
+  }, "\n") })
+  eq(empty_path.ok, true)
+  eq(#empty_path.rpath, 1)
+  eq(empty_path.rpath[1], "")
+
+  local many = {}
+  for index = 1, 20 do many[index] = "lib" .. index .. ".so" end
+  local capped = elf.embedded_dependency_candidates({
+    ok = true, needed = many, rpath = { "/lib" }, runpath = {},
+  }, "/app/module.so")
+  eq(capped.truncated, true)
+  eq(#capped.dependencies, 16)
+
+  local object_path = "/tmp/" .. string.rep("a", 311) .. "é/module.so"
+  local note = rules.embedded_dependency_note({
+    ok = true, needed = { "liblong.so" }, rpath = { "$ORIGIN" }, runpath = {},
+  }, object_path, { classify = function() return { kind = "missing" } end })
+  assert(note:find("...", 1, true), "long candidate path was not bounded")
+  eq(util.to_display(note), note, "candidate truncation split UTF-8")
 end)
 
 T.test("U10 platform parsers", function()

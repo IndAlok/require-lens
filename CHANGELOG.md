@@ -32,6 +32,9 @@
 - Expanded native API mismatch hints with a targeted PUC Lua 5.1–5.5 symbol
   history and compiled fixtures for removed and renamed imports. Results remain
   hypotheses when a dependency or custom runtime could provide the symbol.
+- Added a bounded Linux ELF check for direct dependency candidates under
+  embedded absolute and `$ORIGIN` paths. Reports distinguish candidates from
+  actual loader selection and list the uninspected search mechanisms.
 
 ## 1.0.0
 

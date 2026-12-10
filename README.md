@@ -177,6 +177,7 @@ provides `make install` and `make uninstall`.
 - [Lua bytecode checks](docs/bytecode.md)
 - [Lua source checks](docs/source-analysis.md)
 - [Native Lua API hints](docs/abi-diagnostics.md)
+- [Native dependency candidates](docs/native-dependencies.md)
 - [Security model](docs/security.md)
 - [ABI demo](docs/demo.md)
 - [Testing and parser fuzz smoke](docs/testing.md)

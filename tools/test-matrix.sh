@@ -21,4 +21,7 @@ for version in 5.1.5 5.2.4 5.3.6 5.4.8 5.4.8-int32 5.5.1 luajit-2.1; do
 done
 printf '== full acceptance matrix ==\n'
 python3 tests/cli/run_acceptance.py --suite all --out build/test-results
+printf '== native dependency demonstration ==\n'
+examples/native-dependencies/demo.sh >build/native-dependency-demo.log
+printf 'make demo-native-dependencies: PASS\n'
 printf 'make test-matrix: PASS\n'

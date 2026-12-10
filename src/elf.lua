@@ -282,9 +282,9 @@ local function dynamic_error(result, fallback)
   return fallback
 end
 
-local function dynamic_string(value, prefix)
+local function dynamic_string(value, prefix, allow_empty)
   local contents = value:match("^" .. prefix .. "%s*%[(.*)%]%s*$")
-  if contents == nil or #contents == 0 then return nil end
+  if contents == nil or (#contents == 0 and not allow_empty) then return nil end
   if #contents > DYNAMIC_STRING_LIMIT then return nil end
   return contents
 end
@@ -370,7 +370,7 @@ function M.parse_dynamic(result)
         report.has_dynamic = true
       elseif tag == "RPATH" or tag == "RUNPATH" then
         local label = tag == "RPATH" and "Library rpath:" or "Library runpath:"
-        local path = dynamic_string(value, label)
+        local path = dynamic_string(value, label, true)
         if path == nil then return { ok = false, reason = "unparseable or oversized " .. tag } end
         local list = tag == "RPATH" and report.rpath or report.runpath
         if not add_dynamic_value(list, path, DYNAMIC_PATH_LIMIT, string_budget) then
@@ -399,6 +399,166 @@ function M.parse_dynamic(result)
     return { ok = false, reason = "readelf output mixes dynamic tags with a no-section notice" }
   end
   return report
+end
+
+local EMBEDDED_DIRECTORY_LIMIT = 16
+local EMBEDDED_DEPENDENCY_LIMIT = 16
+local EMBEDDED_CANDIDATE_LIMIT = 16
+
+local function replace_origin_tokens(value, origin)
+  local output = {}
+  local index = 1
+  while index <= #value do
+    local dollar = value:find("$", index, true)
+    if dollar == nil then
+      output[#output + 1] = value:sub(index)
+      break
+    end
+    output[#output + 1] = value:sub(index, dollar - 1)
+    local token_start = dollar + 1
+    local token_end
+    local name
+    if value:sub(token_start, token_start) == "{" then
+      token_start = token_start + 1
+      token_end = value:find("}", token_start, true)
+      if token_end == nil then return nil, "unterminated dynamic token" end
+      name = value:sub(token_start, token_end - 1)
+      index = token_end + 1
+    else
+      token_end = token_start
+      while token_end <= #value do
+        local byte = value:byte(token_end)
+        if not ((byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+            or (byte >= 48 and byte <= 57) or byte == 95) then
+          break
+        end
+        token_end = token_end + 1
+      end
+      if token_end == token_start then return nil, "unrecognized dollar token" end
+      name = value:sub(token_start, token_end - 1)
+      index = token_end
+    end
+    if name ~= "ORIGIN" then
+      return nil, "unsupported dynamic token $" .. name
+    end
+    if origin == nil then return nil, "$ORIGIN cannot be expanded for a relative object path" end
+    output[#output + 1] = origin
+  end
+  local expanded = table.concat(output)
+  if #expanded > DYNAMIC_STRING_LIMIT then return nil, "expanded path exceeds the byte limit" end
+  return expanded
+end
+
+local function absolute_directory(path)
+  if type(path) ~= "string" or path:sub(1, 1) ~= "/" then return nil end
+  local directory = path:match("^(.*)/[^/]*$")
+  if directory == "" then return "/" end
+  return directory
+end
+
+local function split_path_list(value)
+  local parts = {}
+  local start = 1
+  while true do
+    local separator = value:find(":", start, true)
+    if separator == nil then
+      parts[#parts + 1] = value:sub(start)
+      return parts
+    end
+    parts[#parts + 1] = value:sub(start, separator - 1)
+    start = separator + 1
+  end
+end
+
+-- Enumerate only candidates from the object's active embedded path tags.
+-- This deliberately does not model environment, cache, default, or libc paths.
+function M.embedded_dependency_candidates(dynamic, object_path)
+  if type(dynamic) ~= "table" or dynamic.ok ~= true then
+    return { ok = false, reason = "ELF dynamic metadata is unavailable" }
+  end
+  local origin = absolute_directory(object_path)
+  local raw_paths, search_tag = {}, "none"
+  if #dynamic.runpath > 0 then
+    raw_paths, search_tag = dynamic.runpath, "DT_RUNPATH"
+  elseif #dynamic.rpath > 0 then
+    raw_paths, search_tag = dynamic.rpath, "DT_RPATH"
+  end
+
+  local result = {
+    ok = true, search_tag = search_tag, dependencies = {}, limitations = {},
+    truncated = false,
+  }
+  local function limitation(message)
+    if #result.limitations < 12 then result.limitations[#result.limitations + 1] = message end
+  end
+
+  local directories, directory_seen = {}, {}
+  for _, raw_path in ipairs(raw_paths) do
+    for _, raw_directory in ipairs(split_path_list(raw_path)) do
+      if #directories >= EMBEDDED_DIRECTORY_LIMIT then
+        result.truncated = true
+        limitation("embedded path directory limit reached")
+        break
+      end
+      if raw_directory == "" then
+        limitation("an empty embedded path component depends on the process working directory")
+      else
+        local expanded, reason = replace_origin_tokens(raw_directory, origin)
+        if expanded == nil then
+          limitation(reason)
+        elseif expanded:sub(1, 1) ~= "/" then
+          limitation("relative embedded paths depend on the process working directory")
+        elseif not directory_seen[expanded] then
+          directory_seen[expanded] = true
+          directories[#directories + 1] = expanded
+        end
+      end
+    end
+    if result.truncated then break end
+  end
+
+  local candidate_count = 0
+  for index, name in ipairs(dynamic.needed) do
+    if index > EMBEDDED_DEPENDENCY_LIMIT or candidate_count >= EMBEDDED_CANDIDATE_LIMIT then
+      result.truncated = true
+      limitation(index > EMBEDDED_DEPENDENCY_LIMIT
+        and "DT_NEEDED analysis limit reached" or "embedded provider candidate limit reached")
+      break
+    end
+    local dependency = { name = name, candidate_paths = {}, reason = nil }
+    result.dependencies[#result.dependencies + 1] = dependency
+    if name:find("/", 1, true) or name:find("$", 1, true) then
+      local expanded, reason = replace_origin_tokens(name, origin)
+      if expanded == nil then
+        dependency.reason = reason
+      elseif expanded:sub(1, 1) ~= "/" then
+        dependency.reason = "relative DT_NEEDED paths depend on the process working directory"
+      else
+        dependency.candidate_paths[1] = expanded
+        candidate_count = candidate_count + 1
+      end
+    else
+      for _, directory in ipairs(directories) do
+        if candidate_count >= EMBEDDED_CANDIDATE_LIMIT then
+          result.truncated = true
+          limitation("embedded provider candidate limit reached")
+          break
+        end
+        local candidate = directory == "/" and ("/" .. name) or (directory .. "/" .. name)
+        if #candidate > DYNAMIC_STRING_LIMIT then
+          limitation("an embedded provider candidate exceeded the path byte limit")
+        else
+          dependency.candidate_paths[#dependency.candidate_paths + 1] = candidate
+          candidate_count = candidate_count + 1
+        end
+      end
+      if #directories == 0 and dependency.reason == nil then
+        dependency.reason = "no absolute embedded search directory was available"
+      end
+    end
+    if result.truncated then break end
+  end
+  return result
 end
 
 function M.is_defined(row)

@@ -20,6 +20,21 @@ local function total(input)
   local dynamic = elf.parse_dynamic({ ok = true, output = input })
   result_table(dynamic, "dynamic tag parser")
   assert(type(dynamic.ok) == "boolean", "dynamic tag parser omitted status")
+  if dynamic.ok then
+    local candidates = elf.embedded_dependency_candidates(dynamic, "/tmp/module.so")
+    result_table(candidates, "embedded ELF dependency analysis")
+    assert(type(candidates.ok) == "boolean", "dependency analysis omitted status")
+    assert(#candidates.dependencies <= 16, "dependency analysis exceeded its node budget")
+    local candidate_count = 0
+    for _, dependency in ipairs(candidates.dependencies) do
+      for _, path in ipairs(dependency.candidate_paths) do
+        candidate_count = candidate_count + 1
+        assert(path:sub(1, 1) == "/", "relative candidate escaped its context guard")
+        assert(#path <= 4096, "candidate path exceeded its byte budget")
+      end
+    end
+    assert(candidate_count <= 16, "dependency analysis exceeded its path budget")
+  end
 
   local compile = source.parse_output(input)
   result_table(compile, "compile-probe response parser")

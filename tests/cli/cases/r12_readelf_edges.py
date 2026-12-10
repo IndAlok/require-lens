@@ -112,10 +112,36 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert "liblensdep.so" in dependency_evidence
     assert "DT_RUNPATH" in dependency_evidence
     assert "$ORIGIN/deps" in dependency_evidence
-    assert "dependency paths are not resolved" in dependency_evidence
+    assert "Embedded provider candidates (DT_RUNPATH, static only)" in dependency_evidence
+    assert (f"{dependency_library}: readable regular candidate; not loaded or selected"
+            in dependency_evidence)
+    assert "Environment paths" in dependency_evidence
+    assert "transitive dependencies were not checked" in dependency_evidence
     assert report["outcome"] == "located"
     subcases.append({"id": "R12.k", "status": "pass",
-                     "detail": "direct dependency declarations without resolution"})
+                     "detail": "DT_NEEDED and embedded provider candidates without load claims"})
+
+    hidden_dependency = dependency_dir / "liblensdep-hidden.so"
+    os.replace(dependency_library, hidden_dependency)
+    try:
+        missing_proc = lens(version, "demo", lua_path=empty_path, cpath=cpath,
+                            cwd=tmp, fmt="json")
+        assert missing_proc.returncode == 0, missing_proc.stderr.decode("utf-8", "replace")
+        missing_report = parse_json_report(missing_proc)
+        missing_evidence = findings(missing_report)["C_FILE"]["evidence"]
+        assert (f"{dependency_library}: not present at inspection time"
+                in missing_evidence), missing_evidence
+        assert "loader-cache/default/hwcaps" in missing_evidence
+        assert missing_report["outcome"] == "located"
+        failed_oracle = oracle(version, 'require("demo")', cwd=tmp,
+                               env_extra={"LUA_PATH": empty_path, "LUA_CPATH": cpath})
+        assert failed_oracle.returncode != 0
+        assert b"liblensdep.so" in failed_oracle.stderr + failed_oracle.stdout
+    finally:
+        os.replace(hidden_dependency, dependency_library)
+    subcases.append({"id": "R12.n", "status": "pass",
+                     "detail": "missing embedded provider is reported without claiming global absence"})
+
     redacted = lens(version, "demo", lua_path=empty_path, cpath=cpath, cwd=tmp,
                     extra_args=["--redact"])
     assert redacted.returncode == 0, redacted.stderr.decode("utf-8", "replace")
@@ -123,6 +149,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert redacted_report["redacted"] is True
     assert "/home/lens-private-unique/private-libs" not in redacted.stdout.decode(), \
         redacted.stdout.decode()
+    assert str(dependency_library) not in redacted.stdout.decode(), redacted.stdout.decode()
     assert "DT_RUNPATH" in findings(redacted_report)["C_FILE"]["evidence"]
     subcases.append({"id": "R12.l", "status": "pass",
                      "detail": "redacts private path embedded in ELF metadata"})

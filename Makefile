@@ -25,7 +25,7 @@ FENNEL_ARCHIVE := fennel-$(FENNEL_REV).tar.gz
 FENNEL_DIR := $(DEPS)/fennel-1.6.1
 LPEG_1_1_0_SHA := 4b155d67d2246c1ffa7ad7bc466c1ea899bbc40fef0257cc9c03cecbaed4352a
 
-.PHONY: help bootstrap build test test-matrix test-fennel test-neovim test-openresty demo demo-fennel dist install uninstall verify-release fennel
+.PHONY: help bootstrap build test test-matrix test-fennel test-neovim test-openresty demo demo-fennel demo-native-dependencies dist install uninstall verify-release fennel
 
 help:
 	@printf '%s\n' \
@@ -39,6 +39,7 @@ help:
 	  '  make test-openresty       build pinned OpenResty and test worker adapter' \
 	  '  make demo                 show a native module ABI mismatch' \
 	  '  make demo-fennel          run the Fennel searcher/cache demonstration' \
+	  '  make demo-native-dependencies show embedded native provider diagnostics' \
 	  '  make dist                 versioned tarball and SHA256SUMS' \
 	  '  make install PREFIX=...   install under a caller-owned prefix' \
 	  '  make uninstall PREFIX=... remove only files owned by the installation' \
@@ -101,6 +102,9 @@ demo:
 
 demo-fennel: fennel
 	@python3 tests/fennel/test_fennel.py --lua $(DEPS)/lua-5.4.8/bin/lua --verbose
+
+demo-native-dependencies:
+	@examples/native-dependencies/demo.sh
 
 dist: build
 	@tools/dist.sh

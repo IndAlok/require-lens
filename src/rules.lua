@@ -147,10 +147,82 @@ local function dynamic_metadata_note(parsed)
   if #parsed.rpath > 0 then parts[#parts + 1] = "DT_RPATH=" .. metadata_list(parsed.rpath) end
   if #parsed.runpath > 0 then parts[#parts + 1] = "DT_RUNPATH=" .. metadata_list(parsed.runpath) end
   if parsed.nodeflib then parts[#parts + 1] = "DT_FLAGS_1 includes NODEFLIB" end
-  return " Direct ELF metadata (declarations only; dependency paths are not resolved): "
+  return " Direct ELF metadata (declarations only; full loader resolution is not established): "
     .. table.concat(parts, "; ") .. "."
 end
 M.dynamic_metadata_note = dynamic_metadata_note
+
+local function embedded_dependency_note(parsed, object_path, adapter)
+  if parsed == nil or not parsed.ok or #parsed.needed == 0
+    or adapter.classify == nil then
+    return ""
+  end
+  local analysis = elf.embedded_dependency_candidates(parsed, object_path)
+  if not analysis.ok then return "" end
+
+  local lines = {}
+  local checked, omitted = 0, false
+  for _, dependency in ipairs(analysis.dependencies) do
+    if checked >= 8 then
+      omitted = true
+      break
+    end
+    local details = {}
+    for _, candidate_path in ipairs(dependency.candidate_paths) do
+      if checked >= 8 then
+        omitted = true
+        break
+      end
+      checked = checked + 1
+      local candidate = adapter:classify(candidate_path)
+      local status
+      if type(candidate) == "table" and candidate.kind == "regular" and candidate.readable then
+        status = "readable regular candidate; not loaded or selected"
+      elseif type(candidate) == "table" and candidate.kind == "missing" then
+        status = "not present at inspection time"
+      elseif type(candidate) == "table" and candidate.kind == "unreadable" then
+        status = "not readable at inspection time"
+      else
+        local kind = type(candidate) == "table" and candidate.kind or "unknown"
+        status = "not classified (" .. tostring(kind) .. ")"
+      end
+      local shown = util.to_display(candidate_path)
+      if #shown > 320 then
+        local cut = 317
+        while cut > 0 do
+          local next_byte = shown:byte(cut + 1)
+          if next_byte ~= nil and next_byte >= 0x80 and next_byte <= 0xBF then
+            cut = cut - 1
+          else
+            break
+          end
+        end
+        shown = shown:sub(1, cut) .. "..."
+      end
+      details[#details + 1] = shown .. ": " .. status
+    end
+    local line
+    if #details > 0 then
+      line = quoted_metadata(dependency.name) .. " => " .. table.concat(details, ", ")
+    else
+      line = quoted_metadata(dependency.name) .. " => no embedded candidate checked"
+      if dependency.reason ~= nil then
+        line = line .. " (" .. util.to_display(dependency.reason) .. ")"
+      end
+    end
+    lines[#lines + 1] = line
+  end
+  if #lines == 0 then return "" end
+  if omitted or analysis.truncated then lines[#lines + 1] = "<candidate list limited>" end
+  if #analysis.limitations > 0 then
+    lines[#lines + 1] = "some embedded paths were not expanded"
+  end
+  return " Embedded provider candidates (" .. analysis.search_tag .. ", static only): "
+    .. table.concat(lines, "; ") .. ". Environment paths, loader-cache/default/hwcaps "
+    .. "directories, secure-execution rules, libc-specific selection, and transitive "
+    .. "dependencies were not checked; no provider was loaded."
+end
+M.embedded_dependency_note = embedded_dependency_note
 
 local function sort_findings(findings)
   table.sort(findings, function(a, b)
@@ -791,7 +863,9 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
 
   local dynamic_note = ""
   if adapter.readelf_dynamic ~= nil then
-    dynamic_note = dynamic_metadata_note(elf.parse_dynamic(adapter:readelf_dynamic(path)))
+    local dynamic = elf.parse_dynamic(adapter:readelf_dynamic(path))
+    dynamic_note = dynamic_metadata_note(dynamic)
+      .. embedded_dependency_note(dynamic, path, adapter)
   end
 
   local entry = elf.find_entry(parsed.rows, resolution.entry_point,
