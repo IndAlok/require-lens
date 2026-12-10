@@ -4,6 +4,10 @@
 
 - Added cooperative snapshots and custom-searcher/load tracing for initialized
   applications.
+- Added opt-in schema v2 snapshots with caller-supplied CWD and Lua path
+  environment context, offline comparison, and explicit path redaction.
+- Fixed snapshot export when optional debug metadata classifies Lua and C
+  searchers.
 - Added deterministic report redaction, a versioned JSON schema and portable
   schema packaging.
 - Added pinned PUC Lua 5.1–5.5 and LuaJIT test coverage plus a Fennel searcher

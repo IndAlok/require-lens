@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/IndAlok/require-lens/blob/main/docs/schemas/require-lens-snapshot-comparison-v1.schema.json",
   "title": "Require Lens snapshot comparison v1",
-  "description": "Comparison of two bounded cooperative snapshot v1 files. Changed string values are omitted by the CLI; runtime identities are summarized separately and replaced when redaction is enabled.",
+  "description": "Comparison of two matching bounded cooperative snapshot v1 or v2 files. Changed string values are omitted by the CLI; runtime identities are summarized separately and replaced when redaction is enabled.",
   "type": "object",
   "additionalProperties": false,
   "required": [

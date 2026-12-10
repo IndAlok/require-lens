@@ -17,11 +17,14 @@ local probe = rl.probe_searchers("app.module", { include_messages = true })
 | Function | Behavior |
 | --- | --- |
 | `snapshot(options)` | Reads the public package table, paths, configuration, loaded and preload names and types, and searcher slots. It does not call a searcher or loader. Searcher function kind is `unknown` unless debug metadata is explicitly enabled. |
+| `snapshot_context(context, options)` | Returns snapshot schema v2 with explicitly caller-supplied CWD and allowlisted Lua path environment values. It does not call `os.getenv` or read process state outside Lua tables. |
 | `snapshot_json(options)` / `encode_snapshot(snapshot, options)` | Returns a deterministic JSON encoding of a cooperative snapshot, or an error. It performs no file I/O. |
-| `decode_snapshot(text, options)` | Parses bounded JSON and checks the snapshot v1 envelope and required public state. |
+| `snapshot_context_json(context, options)` | Encodes the schema v2 snapshot returned by `snapshot_context`. |
+| `decode_snapshot(text, options)` | Parses bounded JSON and validates a supported snapshot v1 or v2 shape. |
 | `compare_snapshot_json(left, right, options)` | Decodes and compares two exported snapshots without launching a Lua interpreter. |
 | `encode_json(value, options)` / `decode_json(text, options)` | Bounded JSON codec for plain values. `rl.null` represents JSON `null`; `rl.array()` marks an empty table as a JSON array. Decoded arrays retain their array marker. |
 | `compare_snapshots(left, right, options)` | Compares two snapshots from this API and reports changed fields with bounded JSON Pointer paths. Changed strings are omitted unless `include_values = true`. |
+| `redact_snapshot(snapshot, { path_prefixes = {...} })` | Returns a redacted copy of a schema v2 snapshot. It does not mutate the source. |
 | `describe_searchers(options)` | Returns the searcher field, contiguous reachable slots, optional Lua/C function kind and source/line metadata, the first terminating hole, unreachable numeric entries when found, and truncation status. |
 | `probe_searchers(name, options)` | Invokes searchers in order until one returns a loader, errors, or the search limit is reached. It does not invoke the returned loader. |
 | `enable_searcher_trace(options)` | Wraps public searcher slots and records searcher calls and results. |
@@ -53,12 +56,48 @@ Snapshot comparison defaults to 4,096 changes and examines at most 4,096 entries
 from each snapshot list. Both limits can be raised to 100,000. Its outcome is
 `identical`, `different`, or `incomplete`. An incomplete result means a source
 snapshot was truncated, its lists were malformed, package state was unavailable
-on only one side, or a comparison bound was reached. Two snapshots that both
-report an unavailable public `package` table can compare as identical. Module
-names appear in change paths. The comparison covers runtime identity, public
-package paths, searcher metadata, and loaded/preloaded module state; it cannot
-compare process CWD, environment values, native loader state, or adapter-specific
-semantics. Treat comparison results as private diagnostic data.
+on only one side, v2 caller context was incomplete, or a comparison bound was
+reached. Snapshots must use the same schema version. Two v1 snapshots that both
+report an unavailable public `package` table can compare as identical. V2
+comparisons include the supplied CWD and Lua path variables. They do not compare
+native loader state or adapter-specific semantics.
+
+`snapshot()` and `snapshot_json()` remain schema v1 for compatibility. V2 context
+is opt-in:
+
+```lua
+local context = {
+  cwd = "/work/app",
+  environment = {
+    LUA_PATH = false, -- false records that this variable was absent
+    LUA_CPATH = false,
+    LUA_PATH_5_4 = "/work/app/?.lua",
+    LUA_CPATH_5_4 = false,
+  },
+}
+local snapshot = assert(rl.snapshot_context(context))
+local encoded = assert(rl.snapshot_context_json(context))
+```
+
+Only `LUA_PATH`, `LUA_CPATH`, and their `_5_1` through `_5_5` variants are
+accepted. Omitted values are `unknown`; a value of `false` means absent. Values
+longer than 65,536 bytes and CWD values longer than 4,096 bytes are omitted and
+marked truncated. Invalid UTF-8 is omitted and marked. `context.complete` is
+true only when CWD and the variables relevant to the detected runtime's startup
+path precedence are available. PUC Lua 5.2 through 5.5 use versioned variables
+before generic ones; PUC Lua 5.1 and LuaJIT use the generic variables. The
+snapshot reports a startup candidate, not proof of current effective paths:
+`package.path` and `package.cpath` are the direct observed runtime values.
+The rule follows upstream implementations: [PUC Lua 5.1
+`loadlib.c`](https://www.lua.org/source/5.1/loadlib.c.html), [PUC Lua 5.2
+`loadlib.c`](https://www.lua.org/source/5.2/loadlib.c.html), [PUC Lua 5.5
+manual](https://www.lua.org/manual/5.5/manual.html#pdf-package.path), and
+[LuaJIT `lib_package.c`](https://github.com/LuaJIT/LuaJIT/blob/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src/lib_package.c).
+
+All v2 context is marked `caller-supplied` and `verified = false`. Require Lens
+does not query CWD, environment variables, or arbitrary application APIs. The
+caller may provide stale or inaccurate values. Do not pass a full environment
+dump; unrelated environment values are rejected.
 
 Snapshots can be exported by the application and compared later:
 
@@ -67,6 +106,23 @@ local before = assert(rl.snapshot_json())
 -- The application chooses where and how to store this string.
 local comparison = assert(rl.compare_snapshot_json(before, other_snapshot_json))
 ```
+
+To redact an exported v2 snapshot before sharing, provide the private path
+prefixes that apply to the report:
+
+```lua
+local safe = assert(rl.redact_snapshot(snapshot, {
+  path_prefixes = { "/home/alice", "/work/private-project" },
+}))
+local shareable = assert(rl.encode_snapshot(safe))
+```
+
+Path prefixes must be absolute paths. Replacements are stable, longest prefix
+first, and preserve distinctions between paths. Loaded and preload module names
+are replaced consistently; path-bearing text and adapter metadata are scanned
+for supplied prefixes. The function does not mutate the original snapshot.
+Automatic redaction cannot guarantee removal of every secret in arbitrary
+adapter text. Review the result before sharing it.
 
 The CLI can compare two saved files with
 `require-lens --lua /absolute/path/to/lua --compare-snapshots left.json right.json`.
@@ -81,9 +137,10 @@ input or tool error, and `3` incomplete.
 The machine-readable result follows
 [`require-lens-snapshot-comparison-v1.schema.json`](schemas/require-lens-snapshot-comparison-v1.schema.json).
 
-The library does not read or write snapshot files. The JSON format is defined
-by [`require-lens-snapshot-v1.schema.json`](schemas/require-lens-snapshot-v1.schema.json).
-Schema v1 is closed; any shape change requires a new schema version. Unknown
+The library does not read or write snapshot files. V1 and v2 JSON formats are
+defined by [`require-lens-snapshot-v1.schema.json`](schemas/require-lens-snapshot-v1.schema.json)
+and [`require-lens-snapshot-v2.schema.json`](schemas/require-lens-snapshot-v2.schema.json).
+Each schema is closed; any shape change requires a new schema version. Unknown
 top-level or core package fields are rejected by `decode_snapshot`. Generic
 JSON object keys are sorted for deterministic output. Empty Lua tables encode
 as objects; use `rl.array()` to create an empty array. Nonempty dense numeric
@@ -92,10 +149,10 @@ non-finite numbers, and inputs beyond configured bounds return errors.
 
 `decode_json` maps JSON `null` to the identity value `rl.null`, so it remains
 distinct from Lua `nil`. Adapter metadata may contain this value and snapshot
-export preserves it. Snapshot JSON is not automatically redacted: effective
-module paths, module names, and adapter metadata may be sensitive. Review it
-before sharing. `include_debug_metadata = true` may add source paths; automatic
-redaction is not provided by this library API.
+export preserves it. Snapshots are not automatically redacted: effective module
+paths, module names, source paths, and adapter metadata may be sensitive.
+`include_debug_metadata = true` may add source paths. Use `redact_snapshot` on
+v2 data and review the result before sharing.
 
 ## Execution and limits
 

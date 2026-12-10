@@ -527,11 +527,14 @@ return function(T, eq)
 
       local detailed = diagnostics.snapshot({ include_debug_metadata = true })
         .package.searchers.entries[1]
-      eq(detailed.function_kind, "lua")
+      eq(detailed.function_kind, "Lua")
       if type(debug) == "table" and type(debug.getinfo) == "function" then
         assert(type(detailed.source) == "string")
         assert(#detailed.source <= 4096)
         assert(detailed.definition_line > 0)
+        assert(diagnostics.encode_snapshot(diagnostics.snapshot({
+          include_debug_metadata = true,
+        })))
       end
     end)
   end)
@@ -555,7 +558,7 @@ return function(T, eq)
       eq(calls, 0)
       local detailed = guarded.snapshot({ include_debug_metadata = true })
       eq(calls > 0, true)
-      eq(detailed.package.searchers.entries[1].function_kind, "lua")
+      eq(detailed.package.searchers.entries[1].function_kind, "Lua")
       eq(detailed.package.searchers.entries[1].source, "private://synthetic")
       eq(detailed.package.searchers.entries[1].definition_line, 17)
     end)
@@ -1258,5 +1261,209 @@ return function(T, eq)
       assert(encoded:find(module, 1, true) == nil)
       assert(encoded:find(message, 1, true) == nil)
     end, { module })
+  end)
+
+  T.test("U56 caller-supplied snapshots are bounded, raw, and version-aware", function()
+    local environment = { LUA_PATH = false, LUA_CPATH = false }
+    for minor = 1, 5 do
+      environment["LUA_PATH_5_" .. minor] = false
+      environment["LUA_CPATH_5_" .. minor] = false
+    end
+    local runtime = diagnostics.snapshot().runtime
+    local version = runtime.version
+    local rule = runtime.implementation and runtime.implementation:sub(1, 7) == "LuaJIT "
+      and "generic-only" or (version == "Lua 5.1" and "generic-only"
+        or "versioned-before-generic")
+    if rule == "generic-only" then
+      environment.LUA_PATH = "/generic/?.lua"
+      environment.LUA_CPATH = "/generic/?.so"
+    else
+      local minor = version:sub(-1)
+      environment["LUA_PATH_5_" .. minor] = "/versioned/?.lua"
+      environment["LUA_CPATH_5_" .. minor] = "/versioned/?.so"
+    end
+    local snapshot = assert(diagnostics.snapshot_context({
+      cwd = "/private/home/project", environment = environment,
+    }))
+    eq(snapshot.schema_version, 2)
+    eq(snapshot.context.complete, true)
+    eq(snapshot.context.working_directory.verified, false)
+    eq(snapshot.context.environment.path_rules.rule, rule)
+    eq(snapshot.context.environment.path_rules.lua.startup_candidate,
+      rule == "generic-only" and "generic-variable" or "versioned-variable")
+    local encoded = assert(diagnostics.snapshot_context_json({
+      cwd = "/private/home/project", environment = environment,
+    }))
+    local decoded = assert(diagnostics.decode_snapshot(encoded))
+    eq(decoded.schema_version, 2)
+    eq(assert(diagnostics.encode_snapshot(decoded)), encoded)
+
+    local partial = assert(diagnostics.snapshot_context({ cwd = "/tmp" }))
+    eq(partial.context.complete, false)
+    eq(partial.context.environment.complete, false)
+    eq(assert(diagnostics.compare_snapshots(snapshot, partial)).outcome, "incomplete")
+    local changed_environment = {}
+    for key, value in pairs(environment) do changed_environment[key] = value end
+    if rule == "generic-only" then
+      changed_environment.LUA_PATH = "/changed/?.lua"
+    else
+      changed_environment["LUA_PATH_5_" .. version:sub(-1)] = "/changed/?.lua"
+    end
+    local changed = assert(diagnostics.snapshot_context({
+      cwd = "/private/home/project", environment = changed_environment,
+    }))
+    local differences = assert(diagnostics.compare_snapshots(snapshot, changed))
+    eq(differences.outcome, "different")
+    local context_difference
+    for _, item in ipairs(differences.changes) do
+      if item.path:find("/context/environment/variables/", 1, true) == 1 then
+        context_difference = item
+      end
+    end
+    assert(context_difference ~= nil)
+    eq(context_difference.before, nil)
+    eq(context_difference.after, nil)
+
+    local other_schema = diagnostics.snapshot()
+    eq(diagnostics.compare_snapshots(snapshot, other_schema), nil)
+    local calls = 0
+    local hostile_environment = setmetatable({ LUA_PATH = false }, {
+      __index = function() calls = calls + 1; error("context invoked __index") end,
+      __pairs = function() calls = calls + 1; error("context invoked __pairs") end,
+    })
+    local hostile_context = setmetatable({ cwd = "/tmp", environment = hostile_environment }, {
+      __index = function() calls = calls + 1; error("context invoked __index") end,
+      __pairs = function() calls = calls + 1; error("context invoked __pairs") end,
+    })
+    assert(diagnostics.snapshot_context(hostile_context))
+    eq(calls, 0)
+    local invalid = assert(diagnostics.snapshot_context({
+      cwd = string.char(255), environment = { LUA_PATH = string.char(255) },
+    }))
+    eq(invalid.context.complete, false)
+    eq(invalid.context.working_directory.state, "invalid-utf8")
+    eq(invalid.context.environment.variables[1].state, "invalid-utf8")
+    local active_path = rule == "generic-only" and "LUA_PATH"
+      or "LUA_PATH_5_" .. version:sub(-1)
+    local invalid_environment = {}
+    for key, value in pairs(environment) do invalid_environment[key] = value end
+    invalid_environment[active_path] = string.char(255)
+    local invalid_active = assert(diagnostics.snapshot_context({
+      cwd = "/tmp", environment = invalid_environment,
+    }))
+    eq(invalid_active.context.environment.path_rules.lua.startup_candidate,
+      rule == "generic-only" and "generic-variable" or "versioned-variable")
+    eq(invalid_active.context.environment.path_rules.lua.complete, false)
+    local truncated_environment = {}
+    for key, value in pairs(environment) do truncated_environment[key] = value end
+    truncated_environment[active_path] = string.rep("y", 65537)
+    local truncated_active = assert(diagnostics.snapshot_context({
+      cwd = "/tmp", environment = truncated_environment,
+    }))
+    eq(truncated_active.context.environment.path_rules.lua.startup_candidate,
+      rule == "generic-only" and "generic-variable" or "versioned-variable")
+    eq(truncated_active.context.environment.path_rules.lua.complete, false)
+    local invalid_environment_argument = diagnostics.snapshot_context({
+      cwd = "/tmp", environment = false,
+    })
+    eq(invalid_environment_argument, nil)
+    local oversized = assert(diagnostics.snapshot_context({
+      cwd = string.rep("x", 4097), environment = { LUA_PATH = string.rep("y", 65537) },
+    }))
+    eq(oversized.limits.context_truncated, true)
+    eq(oversized.limits.truncated, true)
+    eq(oversized.context.working_directory.byte_length, 4097)
+    eq(oversized.context.environment.variables[1].byte_length, 65537)
+    assert(diagnostics.encode_snapshot(oversized))
+
+    local original_version, original_jit = rawget(_G, "_VERSION"), rawget(_G, "jit")
+    rawset(_G, "_VERSION", "Lua experimental")
+    rawset(_G, "jit", nil)
+    local unknown_ok, unknown = pcall(diagnostics.snapshot_context, {
+      cwd = "/tmp", environment = environment,
+    })
+    rawset(_G, "_VERSION", original_version)
+    rawset(_G, "jit", original_jit)
+    assert(unknown_ok, unknown)
+    eq(unknown.context.environment.path_rules.rule, "unknown")
+    eq(unknown.context.complete, false)
+    assert(diagnostics.encode_snapshot(unknown))
+  end)
+
+  T.test("U57 snapshot redaction is bounded, stable, and non-mutating", function()
+    local environment = { LUA_PATH = false, LUA_CPATH = false }
+    for minor = 1, 5 do
+      environment["LUA_PATH_5_" .. minor] = false
+      environment["LUA_CPATH_5_" .. minor] = false
+    end
+    local runtime = diagnostics.snapshot().runtime
+    local rule = runtime.implementation and runtime.implementation:sub(1, 7) == "LuaJIT "
+      and "generic-only" or (runtime.version == "Lua 5.1" and "generic-only"
+        or "versioned-before-generic")
+    if rule == "generic-only" then
+      environment.LUA_PATH = "/private/home/project/?.lua"
+      environment.LUA_CPATH = false
+    else
+      local minor = runtime.version:sub(-1)
+      environment["LUA_PATH_5_" .. minor] = "/private/home/project/?.lua"
+    end
+    local snapshot = assert(diagnostics.snapshot_context({
+      cwd = "/private/home/project", environment = environment,
+    }, { include_debug_metadata = true }))
+    snapshot.runtime.implementation = "/private/home/lua"
+    snapshot.package.path = "/private/home/project/?.lua"
+    snapshot.package.searchers.entries[1].source = "/private/home/project/searcher.lua"
+    snapshot.package.loaded[#snapshot.package.loaded + 1] = {
+      name = "private.module", value_type = "table", truthy = true,
+    }
+    snapshot.package.preload[#snapshot.package.preload + 1] = {
+      name = "private", value_type = "function", truthy = true,
+    }
+    snapshot.adapters = diagnostics.array({ {
+      id = "snapshot-redaction-fixture", api_version = 1,
+      label = "Snapshot redaction fixture", operations = diagnostics.array(),
+    } })
+    snapshot.adapters[1].semantics = {
+      ["/private/home/project/diagnostic.lua"] = "/private/home/metadata",
+    }
+    snapshot.limitations[#snapshot.limitations + 1] =
+      "path /private/home/project; project metadata is internal"
+    local original_path = snapshot.package.path
+    local redacted = assert(diagnostics.redact_snapshot(snapshot, {
+      path_prefixes = { "/private/home", "/private/home/project" },
+    }))
+    eq(snapshot.package.path, original_path)
+    eq(redacted.redacted, true)
+    local encoded = assert(diagnostics.encode_snapshot(redacted))
+    for _, secret in ipairs({ "/private/home", "private.module", "private" }) do
+      assert(not encoded:find(secret, 1, true), "redacted snapshot retained " .. secret)
+    end
+    assert(encoded:find("<redacted-path-1>", 1, true) ~= nil)
+    assert(encoded:find("<module-1>", 1, true) ~= nil)
+    assert(encoded:find("strings are bounded", 1, true) ~= nil)
+    local decoded = assert(diagnostics.decode_snapshot(encoded))
+    eq(decoded.redacted, true)
+    eq(diagnostics.redact_snapshot(diagnostics.snapshot()), nil)
+    eq(diagnostics.redact_snapshot(snapshot, { path_prefixes = { "" } }), nil)
+    eq(diagnostics.redact_snapshot(snapshot, { path_prefixes = { "relative/private" } }), nil)
+    local collision = assert(diagnostics.snapshot_context({ cwd = "/tmp", environment = {} }))
+    collision.adapters = diagnostics.array({ {
+      id = "snapshot-redaction-collision", api_version = 1,
+      label = "Redaction collision fixture", operations = diagnostics.array(),
+      semantics = {
+        ["/private/home/a"] = true,
+        ["<redacted-path-1>/a"] = false,
+      },
+    } })
+    eq(diagnostics.redact_snapshot(collision, {
+      path_prefixes = { "/private/home" },
+    }), nil)
+    eq(collision.adapters[1].semantics["/private/home/a"], true)
+    local oversized = assert(diagnostics.snapshot_context({
+      cwd = "/tmp", environment = {},
+    }))
+    oversized.package.path = string.rep("/", 5000)
+    eq(diagnostics.redact_snapshot(oversized, { path_prefixes = { "/" } }), nil)
+    eq(oversized.package.path, string.rep("/", 5000))
   end)
 end

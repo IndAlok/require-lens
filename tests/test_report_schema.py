@@ -18,6 +18,7 @@ SCHEMA_V2 = REPO / "docs" / "schemas" / "require-lens-report-v2.schema.json"
 SCHEMA_V3 = REPO / "docs" / "schemas" / "require-lens-report-v3.schema.json"
 SCHEMA_V4 = REPO / "docs" / "schemas" / "require-lens-report-v4.schema.json"
 SNAPSHOT_SCHEMA = REPO / "docs" / "schemas" / "require-lens-snapshot-v1.schema.json"
+SNAPSHOT_SCHEMA_V2 = REPO / "docs" / "schemas" / "require-lens-snapshot-v2.schema.json"
 COMPARISON_SCHEMA = REPO / "docs" / "schemas" / "require-lens-snapshot-comparison-v1.schema.json"
 LAUNCHERS = (REPO / "bin" / "require-lens", REPO / "bin" / "require-lens.py")
 
@@ -104,6 +105,36 @@ def run_snapshot(lua: Path, cwd: Path) -> dict:
         raise AssertionError("snapshot exporter did not emit valid UTF-8 JSON") from error
 
 
+def run_context_snapshot(lua: Path, cwd: Path) -> dict:
+    script = cwd / "emit_context_snapshot.lua"
+    script.write_text(
+        'local rl = dofile(arg[1])\n'
+        'local env = { LUA_PATH = false, LUA_CPATH = false }\n'
+        'for minor = 1, 5 do env["LUA_PATH_5_"..minor] = false; '
+        'env["LUA_CPATH_5_"..minor] = false end\n'
+        'env.LUA_PATH_5_4 = "/private/project/?.lua"\n'
+        'local context = { cwd = "/private/project", environment = env }\n'
+        'local snapshot = assert(rl.snapshot_context(context))\n'
+        'local exported = assert(rl.snapshot_context_json(context))\n'
+        'assert(assert(rl.decode_snapshot(exported)).schema_version == 2)\n'
+        'local redacted = assert(rl.redact_snapshot(snapshot, '
+        '{ path_prefixes = { "/private" } }))\n'
+        'io.write(assert(rl.encode_json({ snapshot = snapshot, redacted = redacted })))\n',
+        encoding="utf-8")
+    process = subprocess.run(
+        [str(lua), str(script), str(REPO / "src" / "diagnostics.lua")],
+        cwd=str(cwd), env={"LC_ALL": "C", "PATH": "/usr/bin:/bin", "HOME": str(cwd)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False,
+    )
+    if process.returncode != 0:
+        raise AssertionError("context snapshot exporter failed: "
+                             + process.stderr.decode("utf-8", "replace"))
+    try:
+        return json.loads(process.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise AssertionError("context snapshot exporter did not emit valid JSON") from error
+
+
 def run_snapshot_comparison(launcher: Path, lua: Path, left: Path, right: Path,
                             cwd: Path, redact: bool = False):
     command = [str(launcher), "--lua", str(lua), "--format", "json",
@@ -141,6 +172,27 @@ def check_snapshot_schema(validator: Draft202012Validator, snapshot: dict) -> No
     for label, document in invalid:
         if validator.is_valid(document):
             raise AssertionError("snapshot schema accepted %s" % label)
+
+
+def check_context_snapshot_schema(validator: Draft202012Validator, snapshot: dict) -> int:
+    validate(validator, snapshot, "cooperative context snapshot")
+    invalid = []
+    wrong_version = json.loads(json.dumps(snapshot))
+    wrong_version["schema_version"] = 1
+    invalid.append(("v1 context snapshot", wrong_version))
+    missing_context_limit = json.loads(json.dumps(snapshot))
+    missing_context_limit["limits"].pop("context_truncated")
+    invalid.append(("missing context truncation state", missing_context_limit))
+    unknown_variable = json.loads(json.dumps(snapshot))
+    unknown_variable["context"]["environment"]["variables"][0]["name"] = "PATH"
+    invalid.append(("non-Lua environment variable", unknown_variable))
+    false_redaction = json.loads(json.dumps(snapshot))
+    false_redaction["redacted"] = False
+    invalid.append(("false redaction marker", false_redaction))
+    for label, document in invalid:
+        if validator.is_valid(document):
+            raise AssertionError("context snapshot schema accepted %s" % label)
+    return 5
 
 
 def check_invalid_comparison_documents(validator: Draft202012Validator,
@@ -307,18 +359,21 @@ def main() -> int:
     schema_v3 = json.loads(SCHEMA_V3.read_text(encoding="utf-8"))
     schema_v4 = json.loads(SCHEMA_V4.read_text(encoding="utf-8"))
     snapshot_schema = json.loads(SNAPSHOT_SCHEMA.read_text(encoding="utf-8"))
+    snapshot_schema_v2 = json.loads(SNAPSHOT_SCHEMA_V2.read_text(encoding="utf-8"))
     comparison_schema = json.loads(COMPARISON_SCHEMA.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema_v1)
     Draft202012Validator.check_schema(schema_v2)
     Draft202012Validator.check_schema(schema_v3)
     Draft202012Validator.check_schema(schema_v4)
     Draft202012Validator.check_schema(snapshot_schema)
+    Draft202012Validator.check_schema(snapshot_schema_v2)
     Draft202012Validator.check_schema(comparison_schema)
     validator = Draft202012Validator(schema_v1)
     validator_v2 = Draft202012Validator(schema_v2)
     validator_v3 = Draft202012Validator(schema_v3)
     validator_v4 = Draft202012Validator(schema_v4)
     snapshot_validator = Draft202012Validator(snapshot_schema)
+    snapshot_validator_v2 = Draft202012Validator(snapshot_schema_v2)
     comparison_validator = Draft202012Validator(comparison_schema)
     passed = 0
     with tempfile.TemporaryDirectory(prefix="require-lens-schema-") as temp:
@@ -339,6 +394,14 @@ def main() -> int:
         snapshot = run_snapshot(args.lua, root)
         check_snapshot_schema(snapshot_validator, snapshot)
         passed += 4
+        context_payload = run_context_snapshot(args.lua, root)
+        context_snapshot = context_payload["snapshot"]
+        check_context_snapshot_schema(snapshot_validator_v2, context_snapshot)
+        validate(snapshot_validator_v2, context_payload["redacted"],
+                 "redacted cooperative context snapshot")
+        if "/private" in json.dumps(context_payload["redacted"]):
+            raise AssertionError("redacted context snapshot retained its path prefix")
+        passed += 6
 
         for launcher_index, launcher in enumerate(LAUNCHERS):
             if not launcher.is_file():

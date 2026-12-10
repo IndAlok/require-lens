@@ -47,6 +47,7 @@ grep -q '"outcome": "located"' "$work/out.json"
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v3.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v4.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-v1.schema.json" ]]
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-v2.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-comparison-v1.schema.json" ]]
 
 cat > "$work/snapshot.lua" <<'LUA'
@@ -60,6 +61,25 @@ LUA
 env -i LC_ALL=C PATH="/usr/bin:/bin" "$lua54" "$work/snapshot.lua" \
   "$prefix/share/require-lens/diagnostics.lua" > "$work/snapshot.json"
 grep -q '"observation":"cooperative-live"' "$work/snapshot.json"
+
+cat > "$work/context-snapshot.lua" <<'LUA'
+local rl = dofile(arg[1])
+local environment = { LUA_PATH = false, LUA_CPATH = false }
+for minor = 1, 5 do
+  environment["LUA_PATH_5_" .. minor] = false
+  environment["LUA_CPATH_5_" .. minor] = false
+end
+local context = { cwd = arg[2], environment = environment }
+local snapshot = assert(rl.snapshot_context(context))
+local redacted = assert(rl.redact_snapshot(snapshot, { path_prefixes = { arg[2] } }))
+assert(rl.compare_snapshots(snapshot, snapshot).outcome == "identical")
+io.write(assert(rl.encode_snapshot(redacted)))
+LUA
+env -i LC_ALL=C PATH="/usr/bin:/bin" "$lua54" "$work/context-snapshot.lua" \
+  "$prefix/share/require-lens/diagnostics.lua" "$work/other cwd" > "$work/context-snapshot.json"
+grep -q '"schema_version":2' "$work/context-snapshot.json"
+grep -q '"redacted":true' "$work/context-snapshot.json"
+! grep -Fq "$work/other cwd" "$work/context-snapshot.json"
 
 python3 - "$work/snapshot.json" "$work/snapshot-changed.json" <<'PY'
 import json
@@ -110,4 +130,5 @@ make -C "$release_dir" uninstall PREFIX="$prefix" >/dev/null
 [[ ! -e "$prefix/share/require-lens/compile-probe.lua" ]]
 [[ ! -e "$prefix/share/require-lens/source-deps.lua" ]]
 [[ ! -e "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-comparison-v1.schema.json" ]]
+[[ ! -e "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-v2.schema.json" ]]
 printf 'verify-release: PASS\n'

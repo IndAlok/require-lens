@@ -17,6 +17,7 @@ local os_table = rawget_value(globals, "os")
 local os_clock = type_value(os_table) == "table" and rawget_value(os_table, "clock") or nil
 local string_sub = string.sub
 local string_gsub = string.gsub
+local string_find = string.find
 local string_byte = string.byte
 local debug_table = rawget_value(globals, "debug")
 local debug_getinfo = type_value(debug_table) == "table"
@@ -42,6 +43,21 @@ local SNAPSHOT_STRING_LIMIT = 65536
 local SNAPSHOT_NAME_LIMIT = 4096
 local SNAPSHOT_NAME_BYTES = 1024 * 1024
 local SNAPSHOT_DIFF_STRING_LIMIT = 4096
+local SNAPSHOT_CWD_LIMIT = 4096
+local SNAPSHOT_ENV_VALUE_LIMIT = 65536
+local SNAPSHOT_CONTEXT_ENVIRONMENT_LIMIT = 12
+local SNAPSHOT_CONTEXT_ENVIRONMENT_NAMES = {
+  LUA_PATH = true, LUA_CPATH = true,
+}
+local SNAPSHOT_CONTEXT_ENVIRONMENT_ORDER = { "LUA_PATH", "LUA_CPATH" }
+for minor = 1, 5 do
+  local path_name = string_format("LUA_PATH_5_%d", minor)
+  local cpath_name = string_format("LUA_CPATH_5_%d", minor)
+  SNAPSHOT_CONTEXT_ENVIRONMENT_NAMES[path_name] = true
+  SNAPSHOT_CONTEXT_ENVIRONMENT_NAMES[cpath_name] = true
+  SNAPSHOT_CONTEXT_ENVIRONMENT_ORDER[#SNAPSHOT_CONTEXT_ENVIRONMENT_ORDER + 1] = path_name
+  SNAPSHOT_CONTEXT_ENVIRONMENT_ORDER[#SNAPSHOT_CONTEXT_ENVIRONMENT_ORDER + 1] = cpath_name
+end
 local ADAPTER_CALLBACKS = {
   "identify", "snapshot", "inspect", "enrich", "cache", "findings",
 }
@@ -694,9 +710,9 @@ local function function_description(value, include_debug_metadata)
   if not ok or type_value(info) ~= "table" then return result end
   local what = rawget_value(info, "what")
   if what == "Lua" then
-    result.function_kind = "lua"
+    result.function_kind = "Lua"
   elseif what == "C" then
-    result.function_kind = "c"
+    result.function_kind = "C"
   end
   if include_debug_metadata then
     local source = rawget_value(info, "source")
@@ -895,7 +911,8 @@ end
 
 local function snapshot_envelope(value)
   return type_value(value) == "table"
-    and rawget_value(value, "schema_version") == 1
+    and (rawget_value(value, "schema_version") == 1
+      or rawget_value(value, "schema_version") == 2)
     and rawget_value(value, "observation") == "cooperative-live"
     and type_value(rawget_value(value, "runtime")) == "table"
     and type_value(rawget_value(value, "package")) == "table"
@@ -972,12 +989,184 @@ local function valid_adapter_entry(value)
   end)
 end
 
+local function context_runtime_rule(runtime)
+  local implementation = rawget_value(runtime, "implementation")
+  if type_value(implementation) == "string"
+    and string_sub(implementation, 1, 7) == "LuaJIT " then
+    return "generic-only"
+  end
+  local version = rawget_value(runtime, "version")
+  if version == "Lua 5.1" then return "generic-only" end
+  if version == "Lua 5.2" or version == "Lua 5.3"
+    or version == "Lua 5.4" or version == "Lua 5.5" then
+    return "versioned-before-generic"
+  end
+  return "unknown"
+end
+
+local function context_path_rule(environment, rule, kind, runtime)
+  local lower = kind == "lua" and "LUA_PATH" or "LUA_CPATH"
+  local variables = rawget_value(environment, "variables")
+  local states = {}
+  if type_value(variables) == "table" then
+    for index = 1, #variables do
+      local item = rawget_value(variables, index)
+      if type_value(item) == "table" then
+        states[rawget_value(item, "name")] = rawget_value(item, "state")
+      end
+    end
+  end
+  local version = rawget_value(runtime, "version")
+  local minor = type_value(version) == "string" and string_sub(version, -1) or nil
+  local versioned = rule == "versioned-before-generic" and minor ~= nil
+    and (kind == "lua" and "LUA_PATH_5_" or "LUA_CPATH_5_") .. minor or nil
+  local generic_state = states[lower]
+  local versioned_state = versioned ~= nil and states[versioned] or nil
+  local candidate, complete
+  if rule == "unknown" then
+    candidate, complete = "unknown", false
+  elseif rule == "generic-only" then
+    if generic_state == "present" then candidate = "generic-variable"
+    elseif generic_state == "truncated" or generic_state == "invalid-utf8" then
+      candidate = "generic-variable"
+    elseif generic_state == "absent" then candidate = "compiled-default"
+    else candidate = "unknown" end
+    complete = generic_state == "present" or generic_state == "absent"
+  else
+    if versioned_state == "present" then candidate = "versioned-variable"
+    elseif versioned_state == "truncated" or versioned_state == "invalid-utf8" then
+      candidate = "versioned-variable"
+    elseif versioned_state ~= "absent" then candidate = "unknown"
+    elseif generic_state == "present" then candidate = "generic-variable"
+    elseif generic_state == "truncated" or generic_state == "invalid-utf8" then
+      candidate = "generic-variable"
+    elseif generic_state == "absent" then candidate = "compiled-default"
+    else candidate = "unknown" end
+    complete = (versioned_state == "present" or versioned_state == "absent")
+      and (generic_state == "present" or generic_state == "absent")
+  end
+  return {
+    generic_variable = lower,
+    versioned_variable = versioned,
+    startup_candidate = candidate,
+    complete = complete,
+  }
+end
+
+local function valid_snapshot_context(value, runtime)
+  if not has_only_fields(value, {
+    source = true, complete = true, working_directory = true,
+    environment = true, limitations = true,
+  }) or rawget_value(value, "source") ~= "caller-supplied"
+    or type_value(rawget_value(value, "complete")) ~= "boolean"
+    or not dense_array(rawget_value(value, "limitations"), function(item)
+      return type_value(item) == "string" and #item <= 4096
+    end) then return false end
+
+  local cwd = rawget_value(value, "working_directory")
+  if not has_only_fields(cwd, {
+    state = true, source = true, verified = true, value = true, byte_length = true,
+  }) or rawget_value(cwd, "source") ~= "caller-supplied"
+    or rawget_value(cwd, "verified") ~= false then return false end
+  local cwd_state = rawget_value(cwd, "state")
+  local cwd_value = rawget_value(cwd, "value")
+  local cwd_length = rawget_value(cwd, "byte_length")
+  if cwd_state == "observed" then
+    if type_value(cwd_value) ~= "string" or #cwd_value > SNAPSHOT_CWD_LIMIT
+      or not valid_utf8(cwd_value) or cwd_length ~= nil then return false end
+  elseif cwd_state == "unavailable" then
+    if cwd_value ~= nil or cwd_length ~= nil then return false end
+  elseif cwd_state == "invalid-utf8" or cwd_state == "truncated" then
+    if cwd_value ~= nil or type_value(cwd_length) ~= "number"
+      or cwd_length < 0 or cwd_length ~= math_floor(cwd_length) then return false end
+    if cwd_state == "truncated" and cwd_length <= SNAPSHOT_CWD_LIMIT then return false end
+    if cwd_state == "invalid-utf8" and cwd_length > SNAPSHOT_CWD_LIMIT then return false end
+  else
+    return false
+  end
+
+  local environment = rawget_value(value, "environment")
+  if not has_only_fields(environment, {
+    source = true, complete = true, variables = true, path_rules = true, truncated = true,
+  }) or rawget_value(environment, "source") ~= "caller-supplied"
+    or type_value(rawget_value(environment, "complete")) ~= "boolean"
+    or type_value(rawget_value(environment, "truncated")) ~= "boolean"
+    or not dense_array(rawget_value(environment, "variables"), function(item)
+      if not has_only_fields(item, {
+        name = true, state = true, value = true, byte_length = true,
+      }) then return false end
+      local name = rawget_value(item, "name")
+      local state = rawget_value(item, "state")
+      local item_value = rawget_value(item, "value")
+      local length = rawget_value(item, "byte_length")
+      if type_value(name) ~= "string"
+        or SNAPSHOT_CONTEXT_ENVIRONMENT_NAMES[name] ~= true then return false end
+      if state == "present" then
+        return type_value(item_value) == "string"
+          and #item_value <= SNAPSHOT_ENV_VALUE_LIMIT and valid_utf8(item_value)
+          and length == nil
+      elseif state == "absent" or state == "unknown" then
+        return item_value == nil and length == nil
+      elseif state == "invalid-utf8" or state == "truncated" then
+        return item_value == nil and type_value(length) == "number"
+          and length >= 0 and length == math_floor(length)
+          and ((state == "truncated" and length > SNAPSHOT_ENV_VALUE_LIMIT)
+            or (state == "invalid-utf8" and length <= SNAPSHOT_ENV_VALUE_LIMIT))
+      end
+      return false
+    end) then return false end
+
+  local variables = rawget_value(environment, "variables")
+  if #variables ~= SNAPSHOT_CONTEXT_ENVIRONMENT_LIMIT then return false end
+  local seen = {}
+  for index = 1, #variables do
+    local name = rawget_value(variables[index], "name")
+    if seen[name] then return false end
+    seen[name] = true
+  end
+  for _, name in ipairs_values(SNAPSHOT_CONTEXT_ENVIRONMENT_ORDER) do
+    if not seen[name] then return false end
+  end
+  local context_truncated = false
+  for index = 1, #variables do
+    if rawget_value(variables[index], "state") == "truncated" then
+      context_truncated = true
+    end
+  end
+  if rawget_value(environment, "truncated") ~= context_truncated then return false end
+  local rules = rawget_value(environment, "path_rules")
+  local expected_rule = context_runtime_rule(runtime)
+  if not has_only_fields(rules, { rule = true, lua = true, c = true })
+    or rawget_value(rules, "rule") ~= expected_rule then return false end
+  for _, key in ipairs_values({ "lua", "c" }) do
+    local item = rawget_value(rules, key)
+    if not has_only_fields(item, {
+      generic_variable = true, versioned_variable = true,
+      startup_candidate = true, complete = true,
+    }) then return false end
+    local expected = context_path_rule(environment, expected_rule, key, runtime)
+    for _, field in ipairs_values({ "generic_variable", "versioned_variable",
+      "startup_candidate", "complete" }) do
+      if rawget_value(item, field) ~= expected[field] then return false end
+    end
+  end
+  local env_complete = rawget_value(rules, "lua").complete
+    and rawget_value(rules, "c").complete
+  if rawget_value(environment, "complete") ~= env_complete then return false end
+  return rawget_value(value, "complete") == (cwd_state == "observed" and env_complete)
+end
+
 local function valid_snapshot(value)
   if not snapshot_envelope(value) then return false end
+  local schema_version = rawget_value(value, "schema_version")
   local root_fields = {
     schema_version = true, observation = true, runtime = true, package = true,
     limitations = true, adapters = true, limits = true,
   }
+  if schema_version == 2 then
+    root_fields.context = true
+    root_fields.redacted = true
+  end
   if not has_only_fields(value, root_fields) then return false end
   local runtime, package_info, limits = rawget_value(value, "runtime"),
     rawget_value(value, "package"), rawget_value(value, "limits")
@@ -994,8 +1183,25 @@ local function valid_snapshot(value)
     })
     or not has_only_fields(limits, {
       entry_limit = true, truncated = true, loaded_truncated = true,
-      preload_truncated = true,
+      preload_truncated = true, context_truncated = true,
     }) then return false end
+  if schema_version == 2 then
+    if not valid_snapshot_context(rawget_value(value, "context"), runtime)
+      or type_value(rawget_value(limits, "context_truncated")) ~= "boolean" then return false end
+    local context = rawget_value(value, "context")
+    local context_cwd = rawget_value(context, "working_directory")
+    local context_environment = rawget_value(context, "environment")
+    local expected_context_truncated = rawget_value(context_cwd, "state") == "truncated"
+      or rawget_value(context_environment, "truncated") == true
+    if rawget_value(limits, "context_truncated") ~= expected_context_truncated
+      or (expected_context_truncated and rawget_value(limits, "truncated") ~= true) then
+      return false
+    end
+    local redacted = rawget_value(value, "redacted")
+    if redacted ~= nil and redacted ~= true then return false end
+  elseif rawget_value(limits, "context_truncated") ~= nil then
+    return false
+  end
 
   for _, key in ipairs_values({ "version", "implementation" }) do
     local item = rawget_value(runtime, key)
@@ -1021,6 +1227,10 @@ local function valid_snapshot(value)
     local item = rawget_value(limits, key)
     if item ~= nil and type_value(item) ~= "boolean" then return false end
   end
+  local context_truncated = rawget_value(limits, "context_truncated")
+  if context_truncated ~= nil and type_value(context_truncated) ~= "boolean" then
+    return false
+  end
 
   if rawget_value(package_info, "available") == false then
     return next_value(package_info, "available") == nil
@@ -1045,7 +1255,7 @@ end
 
 function M.encode_snapshot(snapshot, options)
   if not valid_snapshot(snapshot) then
-    return nil, "input must be a schema v1 cooperative-live snapshot"
+    return nil, "input must be a schema v1 or v2 cooperative-live snapshot"
   end
   return M.encode_json(snapshot, options)
 end
@@ -1054,13 +1264,283 @@ function M.decode_snapshot(text, options)
   local snapshot, err = M.decode_json(text, options)
   if snapshot == nil then return nil, err end
   if not valid_snapshot(snapshot) then
-    return nil, "input must be a schema v1 cooperative-live snapshot"
+    return nil, "input must be a schema v1 or v2 cooperative-live snapshot"
   end
   return snapshot
 end
 
 function M.snapshot_json(options)
   return M.encode_snapshot(M.snapshot(options), options)
+end
+
+local function make_context_snapshot(snapshot, context)
+  if context ~= nil and type_value(context) ~= "table" then
+    return nil, "context must be a table"
+  end
+  if context ~= nil and not has_only_fields(context, { cwd = true, environment = true }) then
+    return nil, "context contains an unsupported field"
+  end
+  local cwd_input
+  if context ~= nil then cwd_input = rawget_value(context, "cwd") end
+  local cwd = { source = "caller-supplied", verified = false }
+  if cwd_input == nil then
+    cwd.state = "unavailable"
+  elseif type_value(cwd_input) ~= "string" then
+    return nil, "context.cwd must be a string or omitted"
+  elseif #cwd_input > SNAPSHOT_CWD_LIMIT then
+    cwd.state = "truncated"
+    cwd.byte_length = #cwd_input
+  elseif not valid_utf8(cwd_input) then
+    cwd.state = "invalid-utf8"
+    cwd.byte_length = #cwd_input
+  else
+    cwd.state = "observed"
+    cwd.value = cwd_input
+  end
+
+  local environment_input
+  if context ~= nil then environment_input = rawget_value(context, "environment") end
+  if environment_input ~= nil and type_value(environment_input) ~= "table" then
+    return nil, "context.environment must be a table or omitted"
+  end
+  if environment_input ~= nil
+    and not has_only_fields(environment_input, SNAPSHOT_CONTEXT_ENVIRONMENT_NAMES) then
+    return nil, "context.environment contains an unsupported variable"
+  end
+  local variables, environment_truncated = json_array(), false
+  for _, name in ipairs_values(SNAPSHOT_CONTEXT_ENVIRONMENT_ORDER) do
+    local item = { name = name }
+    local value
+    if environment_input ~= nil then value = rawget_value(environment_input, name) end
+    if value == false then
+      item.state = "absent"
+    elseif value == nil then
+      item.state = "unknown"
+    elseif type_value(value) ~= "string" then
+      return nil, "context environment values must be strings or false"
+    elseif #value > SNAPSHOT_ENV_VALUE_LIMIT then
+      item.state = "truncated"
+      item.byte_length = #value
+      environment_truncated = true
+    elseif not valid_utf8(value) then
+      item.state = "invalid-utf8"
+      item.byte_length = #value
+    else
+      item.state = "present"
+      item.value = value
+    end
+    variables[#variables + 1] = item
+  end
+  local environment = {
+    source = "caller-supplied",
+    complete = false,
+    variables = variables,
+    truncated = environment_truncated,
+  }
+  local rule = context_runtime_rule(snapshot.runtime)
+  local temporary = { variables = variables }
+  local path_rules = {
+    rule = rule,
+    lua = context_path_rule(temporary, rule, "lua", snapshot.runtime),
+    c = context_path_rule(temporary, rule, "c", snapshot.runtime),
+  }
+  environment.path_rules = path_rules
+  environment.complete = path_rules.lua.complete and path_rules.c.complete
+  local context_complete = cwd.state == "observed" and environment.complete
+  local truncated = cwd.state == "truncated" or environment_truncated
+  local state = snapshot
+  state.schema_version = 2
+  state.context = {
+    source = "caller-supplied",
+    complete = context_complete,
+    working_directory = cwd,
+    environment = environment,
+    limitations = json_array({
+      "Context values are caller-supplied and are not verified against the process.",
+      "The working directory and environment are not queried by Require Lens.",
+      "Path-variable precedence describes startup configuration, not later mutations.",
+      "Environment values outside Lua module path variables are not collected.",
+    }),
+  }
+  state.limits.context_truncated = truncated
+  state.limits.truncated = state.limits.truncated or truncated
+  state.limitations[2] = "CWD and environment values are not queried; optional context is caller-supplied."
+  state.limitations[#state.limitations + 1] =
+    "Caller-supplied context is unverified and may be stale or incomplete."
+  return state
+end
+
+function M.snapshot_context(context, options)
+  local snapshot, err = make_context_snapshot(M.snapshot(options), context)
+  if snapshot == nil then return nil, err end
+  return snapshot
+end
+
+function M.snapshot_context_json(context, options)
+  local snapshot, err = M.snapshot_context(context, options)
+  if snapshot == nil then return nil, err end
+  return M.encode_snapshot(snapshot, options)
+end
+
+local function literal_replace(value, needle, replacement)
+  local pieces, offset, found_any = {}, 1, false
+  while true do
+    local first, last = string_find(value, needle, offset, true)
+    if first == nil then break end
+    found_any = true
+    pieces[#pieces + 1] = string_sub(value, offset, first - 1)
+    pieces[#pieces + 1] = replacement
+    offset = last + 1
+  end
+  if not found_any then return value end
+  pieces[#pieces + 1] = string_sub(value, offset)
+  return table_concat(pieces)
+end
+
+function M.redact_snapshot(snapshot, options)
+  if not valid_snapshot(snapshot) or rawget_value(snapshot, "schema_version") ~= 2 then
+    return nil, "redaction requires a valid schema v2 cooperative-live snapshot"
+  end
+  local prefixes = field_options(options, "path_prefixes")
+  local prefix_values, seen_prefixes = {}, {}
+  local function absolute_prefix(value)
+    local first, second, third = string_byte(value, 1), string_byte(value, 2),
+      string_byte(value, 3)
+    return first == 47 or (first == 92 and second == 92)
+      or ((first >= 65 and first <= 90 or first >= 97 and first <= 122)
+        and second == 58 and (third == 47 or third == 92))
+  end
+  if prefixes ~= nil then
+    if type_value(prefixes) ~= "table" then
+      return nil, "path_prefixes must be an array"
+    end
+    local count, maximum = 0, 0
+    local key, value = next_value(prefixes)
+    while key ~= nil do
+      if type_value(key) ~= "number" or key < 1 or key > 32
+        or key ~= math_floor(key) then return nil, "path_prefixes must be a dense array" end
+      count = count + 1
+      if key > maximum then maximum = key end
+      if type_value(value) ~= "string" or #value == 0 or #value > 4096
+        or not valid_utf8(value) then return nil, "path prefixes must be nonempty UTF-8 strings" end
+      if not absolute_prefix(value) then
+        return nil, "path prefixes must be absolute filesystem paths"
+      end
+      if not seen_prefixes[value] then
+        seen_prefixes[value] = true
+        prefix_values[#prefix_values + 1] = value
+      end
+      key, value = next_value(prefixes, key)
+    end
+    if count ~= maximum then return nil, "path_prefixes must be a dense array" end
+  end
+  sort(prefix_values, function(a, b)
+    if #a == #b then return a < b end
+    return #a > #b
+  end)
+  local path_tokens = {}
+  for index, prefix in ipairs_values(prefix_values) do
+    path_tokens[#path_tokens + 1] = { value = prefix, token = "<redacted-path-" .. index .. ">" }
+  end
+
+  local limits = json_limits(options)
+  local copied, copy_error = json_copy(snapshot, {
+    seen = {}, nodes = 0, node_limit = limits.node_limit,
+    depth_limit = limits.depth_limit, entries = 0, entry_limit = limits.entry_limit,
+    index_limit = limits.index_limit, bytes = 0, byte_limit = limits.byte_limit,
+    string_limit = limits.string_limit,
+  }, 0)
+  if copy_error ~= nil then return nil, copy_error end
+
+  local module_names, seen_names = {}, {}
+  local package_info = rawget_value(copied, "package")
+  for _, field in ipairs_values({ "loaded", "preload" }) do
+    local entries = rawget_value(package_info, field)
+    if type_value(entries) == "table" then
+      for index = 1, #entries do
+        local entry = rawget_value(entries, index)
+        local name = type_value(entry) == "table" and rawget_value(entry, "name") or nil
+        if type_value(name) == "string" and not seen_names[name] then
+          seen_names[name] = true
+          module_names[#module_names + 1] = name
+        end
+      end
+    end
+  end
+  sort(module_names, function(a, b)
+    if #a == #b then return a < b end
+    return #a > #b
+  end)
+  local module_tokens = {}
+  for index, name in ipairs_values(module_names) do
+    module_tokens[name] = "<module-" .. index .. ">"
+  end
+
+  local function redact_string(value)
+    for _, item in ipairs_values(path_tokens) do
+      value = literal_replace(value, item.value, item.token)
+    end
+    return value
+  end
+
+  local copied_limitations = rawget_value(copied, "limitations")
+  copied_limitations[#copied_limitations + 1] =
+    "Automatic redaction cannot guarantee removal of every secret in arbitrary diagnostic text."
+  local state = { seen = {}, nodes = 0, entries = 0 }
+  local function transform(value, depth, scope)
+    if value == JSON_NULL then return JSON_NULL end
+    local kind = type_value(value)
+    if kind == "string" then
+      if scope == "module-entry" and module_tokens[value] ~= nil then
+        return module_tokens[value]
+      end
+      return redact_string(value)
+    end
+    if kind ~= "table" then return value end
+    if depth >= limits.depth_limit then return nil, "redaction nesting limit exceeded" end
+    state.nodes = state.nodes + 1
+    if state.nodes > limits.node_limit then return nil, "redaction node limit exceeded" end
+    if state.seen[value] then return nil, "cyclic snapshot data" end
+    state.seen[value] = true
+    local output = JSON_ARRAYS[value] == true and json_array() or {}
+    local key, child = next_value(value)
+    while key ~= nil do
+      state.entries = state.entries + 1
+      if state.entries > limits.entry_limit then
+        state.seen[value] = nil
+        return nil, "redaction entry limit exceeded"
+      end
+      local new_key = type_value(key) == "string" and redact_string(key) or key
+      if rawget_value(output, new_key) ~= nil then
+        state.seen[value] = nil
+        return nil, "redaction produced duplicate object keys"
+      end
+      local child_scope
+      if scope == nil and key == "package" then child_scope = "package"
+      elseif scope == "package" and (key == "loaded" or key == "preload") then
+        child_scope = "module-array"
+      elseif scope == "module-array" and type_value(key) == "number" then
+        child_scope = "module-entry"
+      elseif scope == "module-entry" then
+        child_scope = key == "name" and "module-entry" or nil
+      end
+      local new_value, err = transform(child, depth + 1, child_scope)
+      if err ~= nil then
+        state.seen[value] = nil
+        return nil, err
+      end
+      rawset_value(output, new_key, new_value)
+      key, child = next_value(value, key)
+    end
+    state.seen[value] = nil
+    return output
+  end
+  local redacted, err = transform(copied, 0)
+  if err ~= nil then return nil, err end
+  redacted.redacted = true
+  local _, validation_error = M.encode_snapshot(redacted, options)
+  if validation_error ~= nil then return nil, validation_error end
+  return redacted
 end
 
 local function bounded_array_length(value, limit)
@@ -1093,7 +1573,10 @@ end
 
 function M.compare_snapshots(left, right, options)
   if not snapshot_envelope(left) or not snapshot_envelope(right) then
-    return nil, "both inputs must be schema v1 cooperative-live snapshots"
+    return nil, "both inputs must be supported cooperative-live snapshots"
+  end
+  if rawget_value(left, "schema_version") ~= rawget_value(right, "schema_version") then
+    return nil, "snapshot schema versions must match"
   end
 
   local entry_limit = bounded_integer(field_options(options, "entry_limit"), 4096, 100000)
@@ -1124,6 +1607,25 @@ function M.compare_snapshots(left, right, options)
       and rawget_value(left_limits, "truncated") == true)
     or (type_value(right_limits) == "table"
       and rawget_value(right_limits, "truncated") == true)
+  local snapshot_version = rawget_value(left, "schema_version")
+  if snapshot_version == 2 then
+    local left_context = rawget_value(left, "context")
+    local right_context = rawget_value(right, "context")
+    if type_value(left_context) ~= "table" or type_value(right_context) ~= "table" then
+      report.truncated = true
+    else
+      report.truncated = report.truncated
+        or rawget_value(left_context, "complete") ~= true
+        or rawget_value(right_context, "complete") ~= true
+      local left_environment = rawget_value(left_context, "environment")
+      local right_environment = rawget_value(right_context, "environment")
+      report.truncated = report.truncated
+        or type_value(left_environment) ~= "table"
+        or type_value(right_environment) ~= "table"
+        or rawget_value(left_environment, "complete") ~= true
+        or rawget_value(right_environment, "complete") ~= true
+    end
+  end
 
   local function add(path, before, after)
     if before == after then return end
@@ -1170,6 +1672,66 @@ function M.compare_snapshots(left, right, options)
       "version", "version_type", "version_truncated", "implementation",
       "implementation_truncated",
     })
+
+  if snapshot_version == 2 then
+    local left_context = rawget_value(left, "context")
+    local right_context = rawget_value(right, "context")
+    compare_fields("/context", left_context, right_context, { "source", "complete" })
+    local left_cwd = type_value(left_context) == "table"
+      and rawget_value(left_context, "working_directory") or nil
+    local right_cwd = type_value(right_context) == "table"
+      and rawget_value(right_context, "working_directory") or nil
+    compare_fields("/context/working_directory", left_cwd, right_cwd,
+      { "state", "source", "verified", "value", "byte_length" })
+    local left_environment = type_value(left_context) == "table"
+      and rawget_value(left_context, "environment") or nil
+    local right_environment = type_value(right_context) == "table"
+      and rawget_value(right_context, "environment") or nil
+    compare_fields("/context/environment", left_environment, right_environment,
+      { "source", "complete", "truncated" })
+    if type_value(left_environment) == "table" and type_value(right_environment) == "table" then
+      local left_rules = rawget_value(left_environment, "path_rules")
+      local right_rules = rawget_value(right_environment, "path_rules")
+      compare_fields("/context/environment/path_rules", left_rules, right_rules, { "rule" })
+      for _, kind in ipairs_values({ "lua", "c" }) do
+        compare_fields("/context/environment/path_rules/" .. kind,
+          type_value(left_rules) == "table" and rawget_value(left_rules, kind) or nil,
+          type_value(right_rules) == "table" and rawget_value(right_rules, kind) or nil,
+          { "generic_variable", "versioned_variable", "startup_candidate", "complete" })
+      end
+      local function variable_map(environment)
+        local entries = rawget_value(environment, "variables")
+        local count, was_truncated = bounded_array_length(entries, entry_limit)
+        local map = {}
+        for index = 1, count do
+          local item = rawget_value(entries, index)
+          local name = type_value(item) == "table" and rawget_value(item, "name") or nil
+          if type_value(name) ~= "string" or map[name] ~= nil then
+            was_truncated = true
+            break
+          end
+          map[name] = item
+        end
+        return map, was_truncated
+      end
+      local before_map, before_truncated = variable_map(left_environment)
+      local after_map, after_truncated = variable_map(right_environment)
+      report.truncated = report.truncated or before_truncated or after_truncated
+      local names, seen = {}, {}
+      for name in next_value, before_map do names[#names + 1] = name; seen[name] = true end
+      for name in next_value, after_map do
+        if not seen[name] then names[#names + 1] = name end
+      end
+      sort(names)
+      for _, name in ipairs_values(names) do
+        local before, after = before_map[name], after_map[name]
+        local path = "/context/environment/variables/" .. pointer_component(name)
+        compare_fields(path, before, after, { "state", "value", "byte_length" })
+      end
+    elseif left_environment ~= right_environment then
+      report.truncated = true
+    end
+  end
 
   local left_package = rawget_value(left, "package")
   local right_package = rawget_value(right, "package")

@@ -1,0 +1,1033 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/IndAlok/require-lens/blob/main/docs/schemas/require-lens-snapshot-v2.schema.json",
+  "title": "Require Lens cooperative snapshot v2",
+  "description": "Bounded public package-table snapshot with explicit caller-supplied environment context.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "observation",
+    "runtime",
+    "package",
+    "limitations",
+    "adapters",
+    "limits",
+    "context"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "observation": {
+      "const": "cooperative-live"
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "version_type": {
+          "enum": [
+            "nil",
+            "string",
+            "number",
+            "boolean",
+            "table",
+            "function",
+            "userdata",
+            "thread"
+          ]
+        },
+        "version_truncated": {
+          "type": "boolean"
+        },
+        "implementation": {
+          "type": "string"
+        },
+        "implementation_truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "package": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "available"
+          ],
+          "properties": {
+            "available": {
+              "const": false
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "available",
+            "path_type",
+            "cpath_type",
+            "config_type",
+            "searchers",
+            "loaded",
+            "preload"
+          ],
+          "properties": {
+            "available": {
+              "const": true
+            },
+            "path_type": {
+              "type": "string"
+            },
+            "cpath_type": {
+              "type": "string"
+            },
+            "config_type": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "cpath": {
+              "type": "string",
+              "maxLength": 65536
+            },
+            "config": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "path_truncated": {
+              "type": "boolean"
+            },
+            "cpath_truncated": {
+              "type": "boolean"
+            },
+            "config_truncated": {
+              "type": "boolean"
+            },
+            "searchers": {
+              "$ref": "#/$defs/searchers"
+            },
+            "loaded": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/moduleEntry"
+              },
+              "maxItems": 100000
+            },
+            "preload": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/moduleEntry"
+              },
+              "maxItems": 100000
+            }
+          }
+        }
+      ]
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 4096
+      },
+      "maxItems": 64
+    },
+    "adapters": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/adapter"
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entry_limit",
+        "truncated",
+        "context_truncated"
+      ],
+      "properties": {
+        "entry_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "loaded_truncated": {
+          "type": "boolean"
+        },
+        "preload_truncated": {
+          "type": "boolean"
+        },
+        "context_truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "redacted": {
+      "const": true
+    },
+    "context": {
+      "$ref": "#/$defs/context"
+    }
+  },
+  "$defs": {
+    "moduleEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value_type",
+        "truthy"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "value_type": {
+          "enum": [
+            "nil",
+            "string",
+            "number",
+            "boolean",
+            "table",
+            "function",
+            "userdata",
+            "thread"
+          ]
+        },
+        "truthy": {
+          "type": "boolean"
+        }
+      }
+    },
+    "searchers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "entries",
+        "length",
+        "truncated",
+        "unreachable_entries",
+        "tail_scan_truncated"
+      ],
+      "properties": {
+        "field": {
+          "enum": [
+            "loaders",
+            "searchers"
+          ]
+        },
+        "entries": {
+          "type": "array",
+          "maxItems": 100001,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "index",
+              "value_type",
+              "is_hole",
+              "reachable"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "value_type": {
+                "enum": [
+                  "nil",
+                  "string",
+                  "number",
+                  "boolean",
+                  "table",
+                  "function",
+                  "userdata",
+                  "thread"
+                ]
+              },
+              "is_hole": {
+                "type": "boolean"
+              },
+              "reachable": {
+                "type": "boolean"
+              },
+              "function_kind": {
+                "enum": [
+                  "unknown",
+                  "Lua",
+                  "C"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "maxLength": 4096
+              },
+              "source_truncated": {
+                "type": "boolean"
+              },
+              "definition_line": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "terminated_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100001
+        },
+        "unreachable_entries": {
+          "type": "boolean"
+        },
+        "tail_scan_truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "jsonValue": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/jsonValue"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/jsonValue"
+          }
+        }
+      ]
+    },
+    "adapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "api_version",
+        "label",
+        "operations"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "api_version": {
+          "const": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "operations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "identify",
+              "snapshot",
+              "inspect",
+              "enrich",
+              "cache",
+              "findings"
+            ]
+          }
+        },
+        "semantics": {
+          "$ref": "#/$defs/jsonValue"
+        },
+        "limitations": {
+          "$ref": "#/$defs/jsonValue"
+        }
+      }
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "complete",
+        "working_directory",
+        "environment",
+        "limitations"
+      ],
+      "properties": {
+        "source": {
+          "const": "caller-supplied"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "working_directory": {
+          "$ref": "#/$defs/contextPath"
+        },
+        "environment": {
+          "$ref": "#/$defs/contextEnvironment"
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "maxItems": 64
+        }
+      }
+    },
+    "contextPath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "source",
+        "verified"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "observed",
+            "unavailable",
+            "invalid-utf8",
+            "truncated"
+          ]
+        },
+        "source": {
+          "const": "caller-supplied"
+        },
+        "verified": {
+          "const": false
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "const": "observed"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "not": {
+            "required": [
+              "byte_length"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "unavailable"
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "value"
+                ]
+              },
+              {
+                "required": [
+                  "byte_length"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "invalid-utf8"
+            }
+          },
+          "required": [
+            "byte_length"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "truncated"
+            }
+          },
+          "required": [
+            "byte_length"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        }
+      ]
+    },
+    "contextEnvironment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "complete",
+        "variables",
+        "path_rules",
+        "truncated"
+      ],
+      "properties": {
+        "source": {
+          "const": "caller-supplied"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "variables": {
+          "type": "array",
+          "minItems": 12,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/contextVariable"
+          },
+          "uniqueItems": true,
+          "allOf": [
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_PATH"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_CPATH"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_PATH_5_1"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_CPATH_5_1"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_PATH_5_2"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_CPATH_5_2"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_PATH_5_3"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_CPATH_5_3"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_PATH_5_4"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_CPATH_5_4"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_PATH_5_5"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            },
+            {
+              "contains": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "const": "LUA_CPATH_5_5"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          ]
+        },
+        "path_rules": {
+          "$ref": "#/$defs/pathRules"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "contextVariable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "state"
+      ],
+      "properties": {
+        "name": {
+          "enum": [
+            "LUA_PATH",
+            "LUA_CPATH",
+            "LUA_PATH_5_1",
+            "LUA_CPATH_5_1",
+            "LUA_PATH_5_2",
+            "LUA_CPATH_5_2",
+            "LUA_PATH_5_3",
+            "LUA_CPATH_5_3",
+            "LUA_PATH_5_4",
+            "LUA_CPATH_5_4",
+            "LUA_PATH_5_5",
+            "LUA_CPATH_5_5"
+          ]
+        },
+        "state": {
+          "enum": [
+            "present",
+            "absent",
+            "unknown",
+            "invalid-utf8",
+            "truncated"
+          ]
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "const": "present"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "not": {
+            "required": [
+              "byte_length"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "enum": [
+                "absent",
+                "unknown"
+              ]
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "value"
+                ]
+              },
+              {
+                "required": [
+                  "byte_length"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "invalid-utf8"
+            }
+          },
+          "required": [
+            "byte_length"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "truncated"
+            }
+          },
+          "required": [
+            "byte_length"
+          ],
+          "not": {
+            "required": [
+              "value"
+            ]
+          }
+        }
+      ]
+    },
+    "pathRules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule",
+        "lua",
+        "c"
+      ],
+      "properties": {
+        "rule": {
+          "enum": [
+            "versioned-before-generic",
+            "generic-only",
+            "unknown"
+          ]
+        },
+        "lua": {
+          "$ref": "#/$defs/pathRule"
+        },
+        "c": {
+          "$ref": "#/$defs/pathRule"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "versioned-before-generic"
+              }
+            },
+            "required": [
+              "rule"
+            ]
+          },
+          "then": {
+            "properties": {
+              "lua": {
+                "required": [
+                  "versioned_variable"
+                ],
+                "properties": {
+                  "generic_variable": {
+                    "const": "LUA_PATH"
+                  },
+                  "versioned_variable": {
+                    "enum": [
+                      "LUA_PATH_5_2",
+                      "LUA_PATH_5_3",
+                      "LUA_PATH_5_4",
+                      "LUA_PATH_5_5"
+                    ]
+                  }
+                }
+              },
+              "c": {
+                "required": [
+                  "versioned_variable"
+                ],
+                "properties": {
+                  "generic_variable": {
+                    "const": "LUA_CPATH"
+                  },
+                  "versioned_variable": {
+                    "enum": [
+                      "LUA_CPATH_5_2",
+                      "LUA_CPATH_5_3",
+                      "LUA_CPATH_5_4",
+                      "LUA_CPATH_5_5"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "generic-only"
+              }
+            },
+            "required": [
+              "rule"
+            ]
+          },
+          "then": {
+            "properties": {
+              "lua": {
+                "properties": {
+                  "generic_variable": {
+                    "const": "LUA_PATH"
+                  },
+                  "startup_candidate": {
+                    "enum": [
+                      "generic-variable",
+                      "compiled-default",
+                      "unknown"
+                    ]
+                  }
+                },
+                "not": {
+                  "required": [
+                    "versioned_variable"
+                  ]
+                }
+              },
+              "c": {
+                "properties": {
+                  "generic_variable": {
+                    "const": "LUA_CPATH"
+                  },
+                  "startup_candidate": {
+                    "enum": [
+                      "generic-variable",
+                      "compiled-default",
+                      "unknown"
+                    ]
+                  }
+                },
+                "not": {
+                  "required": [
+                    "versioned_variable"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "unknown"
+              }
+            },
+            "required": [
+              "rule"
+            ]
+          },
+          "then": {
+            "properties": {
+              "lua": {
+                "properties": {
+                  "startup_candidate": {
+                    "const": "unknown"
+                  },
+                  "complete": {
+                    "const": false
+                  }
+                },
+                "not": {
+                  "required": [
+                    "versioned_variable"
+                  ]
+                }
+              },
+              "c": {
+                "properties": {
+                  "startup_candidate": {
+                    "const": "unknown"
+                  },
+                  "complete": {
+                    "const": false
+                  }
+                },
+                "not": {
+                  "required": [
+                    "versioned_variable"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "pathRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generic_variable",
+        "startup_candidate",
+        "complete"
+      ],
+      "properties": {
+        "generic_variable": {
+          "enum": [
+            "LUA_PATH",
+            "LUA_CPATH"
+          ]
+        },
+        "versioned_variable": {
+          "type": "string"
+        },
+        "startup_candidate": {
+          "enum": [
+            "versioned-variable",
+            "generic-variable",
+            "compiled-default",
+            "unknown"
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

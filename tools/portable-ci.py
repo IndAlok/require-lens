@@ -137,6 +137,9 @@ def smoke(lua, extracted, tmp):
     comparison_schema = extracted / "docs/schemas/require-lens-snapshot-comparison-v1.schema.json"
     if not comparison_schema.is_file():
         raise ValueError("portable archive is missing the snapshot comparison schema")
+    context_schema = extracted / "docs/schemas/require-lens-snapshot-v2.schema.json"
+    if not context_schema.is_file():
+        raise ValueError("portable archive is missing the snapshot v2 schema")
     adapter = extracted / "examples/adapters/fennel_cache.lua"
     neovim_adapter = extracted / "examples/adapters/neovim.lua"
     if not neovim_adapter.is_file():
@@ -252,6 +255,28 @@ def smoke(lua, extracted, tmp):
     snapshot_bytes = subprocess.check_output(
         [str(lua), "--", str(snapshot_helper), str(diagnostics)],
         cwd=cwd, env=diagnostic_env, timeout=15)
+    context_helper = tmp / "export-context-snapshot.lua"
+    context_helper.write_text(
+        'local api = dofile(arg[1])\n'
+        'local env = { LUA_PATH = false, LUA_CPATH = false }\n'
+        'for minor = 1, 5 do env["LUA_PATH_5_"..minor] = false; '
+        'env["LUA_CPATH_5_"..minor] = false end\n'
+        'env.LUA_PATH_5_4 = "/portable/private-home/?.lua"\n'
+        'local context = { cwd = "/portable/private-home/project", environment = env }\n'
+        'local snapshot = assert(api.snapshot_context(context))\n'
+        'local redacted = assert(api.redact_snapshot(snapshot, '
+        '{ path_prefixes = { "/portable/private-home" } }))\n'
+        'io.write(assert(api.encode_json({ snapshot = snapshot, redacted = redacted })))\n',
+        encoding="utf-8")
+    context_bytes = subprocess.check_output(
+        [str(lua), "--", str(context_helper), str(diagnostics)],
+        cwd=cwd, env=diagnostic_env, timeout=15)
+    context_report = json.loads(context_bytes.decode("utf-8"))
+    assert context_report["snapshot"]["schema_version"] == 2
+    assert context_report["snapshot"]["context"]["complete"] is True
+    redacted_context = json.dumps(context_report["redacted"])
+    assert "/portable/private-home" not in redacted_context
+    assert context_report["redacted"]["redacted"] is True
     left_snapshot = tmp / "before snapshot.json"
     right_snapshot = tmp / "after snapshot.json"
     left_snapshot.write_bytes(snapshot_bytes)

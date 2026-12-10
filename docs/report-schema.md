@@ -39,12 +39,14 @@ lets consumers reject unknown report shapes rather than silently misread them.
 
 The CLI's `--compare-snapshots LEFT RIGHT` operation emits a separate
 [`snapshot comparison v1 schema`](schemas/require-lens-snapshot-comparison-v1.schema.json).
-It reports changed JSON Pointer paths and value types without including changed
-string values. Loaded and preload module names remain visible unless `--redact`
-is used; redaction also replaces the observed runtime identity strings.
-Outcomes are `identical`, `different`, or `incomplete`; the command
-uses exit codes 0, 1, and 3 respectively, while invalid input or tool errors
-exit 2. This schema does not change the existing static module report schemas.
+It accepts matching cooperative snapshot schema v1 or v2 inputs and reports
+changed JSON Pointer paths and value types without including changed string
+values. V2 comparison includes caller-supplied CWD and Lua path variables.
+Loaded and preload module names remain visible unless `--redact` is used;
+redaction also replaces the observed runtime identity strings. Outcomes are
+`identical`, `different`, or `incomplete`; the command uses exit codes 0, 1, and
+3 respectively, while invalid input or tool errors exit 2. This schema does not
+change the existing static module report schemas.
 
 ## Schema v2: optional source evidence
 
