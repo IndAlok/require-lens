@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from rl_harness import lens, parse_json_report
+from rl_harness import lens, oracle, parse_json_report
 
 
 def run(version: str, tmp: Path, subcases: list[dict]) -> None:
@@ -79,6 +79,31 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert not marker.exists()
     subcases.append({"id": "R23.redact", "status": "pass",
                      "detail": "recursive node names and source paths are redacted"})
+
+    (tree / "oracle_root.lua").write_text(
+        'local value = require("oracle.mid")\nreturn "root:" .. value\n',
+        encoding="utf-8")
+    (tree / "oracle").mkdir()
+    (tree / "oracle/mid.lua").write_text(
+        'local leaf = require("oracle.leaf")\nreturn "mid:" .. leaf\n',
+        encoding="utf-8")
+    (tree / "oracle/leaf.lua").write_text('return "leaf"\n', encoding="utf-8")
+    oracle_report = lens(
+        version, "oracle_root", lua_path=lua_path, cpath=str(empty / "?.so"), cwd=tmp,
+        extra_args=["--dependency-graph-depth", "3"],
+    )
+    assert oracle_report.returncode == 0
+    oracle_graph = parse_json_report(oracle_report)["dependency_graph"]
+    assert [node["module"] for node in oracle_graph["nodes"]] == [
+        "oracle_root", "oracle.mid", "oracle.leaf"]
+    assert [edge["relation"] for edge in oracle_graph["edges"]] == ["new", "new"]
+    actual = oracle(
+        version, "assert(require('oracle_root') == 'root:mid:leaf')", cwd=tmp,
+        env_extra={"LUA_PATH": lua_path, "LUA_CPATH": str(empty / "?.so")},
+    )
+    assert actual.returncode == 0, actual.stderr.decode("utf-8", "replace")
+    subcases.append({"id": "R23.oracle", "status": "pass",
+                     "detail": "independent require oracle confirms the recursive candidate chain"})
 
     budget_root = tree / "budget.lua"
     budget_names = [f"budget.m{index:02d}" for index in range(1, 10)]
