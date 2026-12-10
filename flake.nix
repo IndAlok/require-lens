@@ -12,6 +12,7 @@
         let
           pkgs = import nixpkgs { inherit system; };
           lua = pkgs.lua5_4;
+          luarocks = lua.pkgs.luarocks_bootstrap;
           toolPath = pkgs.lib.makeBinPath [
             pkgs.binutils
             pkgs.coreutils
@@ -47,6 +48,7 @@
               pkgs.gawk
               pkgs.gnugrep
               pkgs.gnused
+              pkgs.findutils
               pkgs.gnumake
               pkgs.lua5_4
               pkgs.makeWrapper
@@ -70,7 +72,14 @@
                 --set REQUIRE_LENS_TOOL_PATH ${toolPath}
             '';
             doInstallCheck = true;
-            nativeInstallCheckInputs = [ pkgs.python3 pkgs.lua5_4 ];
+            nativeInstallCheckInputs = [
+              pkgs.findutils
+              pkgs.python3
+              pkgs.unzip
+              pkgs.which
+              lua
+              luarocks
+            ];
             installCheckPhase = ''
               runHook preInstallCheck
               report="$TMPDIR/report.json"
@@ -101,6 +110,11 @@
               assert graph["complete"] is False
               assert not pathlib.Path(marker_path).exists()
               PYTHON
+              python3 "$src/tests/luarocks/test_luarocks.py" \
+                --lua ${lua}/bin/lua \
+                --luarocks ${luarocks}/bin/luarocks \
+                --luarocks-share ${luarocks}/share/lua/5.4 \
+                --repo "$PWD"
               runHook postInstallCheck
             '';
             meta = {
@@ -123,12 +137,16 @@
               gawk
               gnugrep
               gnused
+              findutils
               gnumake
               gnutar
               gzip
               lua5_4
+              lua5_4.pkgs.luarocks_bootstrap
               python3
               shellcheck
+              unzip
+              which
             ];
           };
         };

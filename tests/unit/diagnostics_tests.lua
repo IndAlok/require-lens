@@ -929,4 +929,174 @@ return function(T, eq)
     eq(malformed, nil)
     assert(malformed_err:find("right snapshot", 1, true) ~= nil)
   end)
+
+  T.test("U51 LuaRocks adapter inspects only an already-loaded public API", function()
+    with_package(function(ctx)
+      local adapter = dofile(arg[1] .. "/examples/adapters/luarocks_loader.lua")
+      assert(diagnostics.register_adapter(adapter))
+      rawset(ctx.loaded, "luarocks.loader", nil)
+
+      local identified = assert(diagnostics.run_adapter("luarocks-loader-live",
+        "identify", {}, { allow_execution = true }))
+      eq(identified.data, false)
+      local unavailable = assert(diagnostics.run_adapter("luarocks-loader-live",
+        "inspect", { module = "lens_fixture" }, { allow_execution = true }))
+      eq(unavailable.data.status, "loader-unavailable")
+
+      local calls = 0
+      rawset(ctx.loaded, "luarocks.loader", {
+        which = function(name, where)
+          calls = calls + 1
+          eq(name, "lens_fixture")
+          eq(where, "l")
+          return "/private/rocks/lens_fixture.lua", "fixture-rock", "2.0-1", "l"
+        end,
+      })
+      identified = assert(diagnostics.run_adapter("luarocks-loader-live",
+        "identify", {}, { allow_execution = true }))
+      eq(identified.data, true)
+      eq(calls, 0)
+
+      local denied, denied_error = diagnostics.run_adapter("luarocks-loader-live",
+        "inspect", { module = "lens_fixture" })
+      eq(denied, nil)
+      assert(denied_error:find("allow_execution", 1, true) ~= nil)
+      eq(calls, 0)
+
+      local invalid = assert(diagnostics.run_adapter("luarocks-loader-live",
+        "inspect", { module = "../outside" }, { allow_execution = true }))
+      eq(invalid.data.status, "invalid-module")
+      eq(calls, 0)
+
+      local inspected = assert(diagnostics.run_adapter("luarocks-loader-live",
+        "inspect", { module = "lens_fixture" }, { allow_execution = true }))
+      eq(inspected.data.status, "candidate")
+      eq(inspected.data.rock, "fixture-rock")
+      eq(inspected.data.version, "2.0-1")
+      eq(inspected.data.loader_kind, "l")
+      eq(inspected.data.evidence_source, "luarocks.loader.which")
+      eq(calls, 1)
+
+      rawset(ctx.loaded, "luarocks.loader", {
+        which = function() error({ private = "details" }) end,
+      })
+      local failed = assert(diagnostics.run_adapter("luarocks-loader-live",
+        "inspect", { module = "lens_fixture" }, { allow_execution = true }))
+      eq(failed.data.status, "loader-error")
+      eq(failed.data.error_type, "table")
+      assert(diagnostics.unregister_adapter("luarocks-loader-live"))
+    end, { "luarocks.loader" })
+  end)
+
+  T.test("U52 LuaRocks trace preserves searcher identity and require results", function()
+    local module = "__require_lens_luarocks_trace"
+    local failure_module = module .. "_failure"
+    with_package(function(ctx)
+      local adapter = dofile(arg[1] .. "/examples/adapters/luarocks_loader.lua")
+      assert(diagnostics.register_adapter(adapter))
+      local nested_searcher = function(name)
+        if name == module then
+          return function() return "traced-rock" end, "fixture-loader-data"
+        elseif name == failure_module then
+          return function() error("controlled module failure") end, "bad-loader-data"
+        end
+      end
+      local searcher_calls = 0
+      local loaders = ctx.searchers
+      local loader_record
+      local function call_other_loaders(name)
+        for _, searcher in ipairs(loaders) do
+          if searcher ~= loader_record.luarocks_loader then
+            local candidate, loader_data = searcher(name)
+            if type(candidate) == "function" then return candidate, loader_data end
+          end
+        end
+        return "no fixture loader"
+      end
+      local luarocks_searcher = function(name)
+        searcher_calls = searcher_calls + 1
+        eq(rawget(loaders, 1), loader_record.luarocks_loader)
+        return call_other_loaders(name)
+      end
+      rawset(ctx.searchers, 1, luarocks_searcher)
+      rawset(ctx.searchers, 2, nested_searcher)
+      loader_record = {
+        which = function() return "/rocks/fixture.lua", "fixture", "1.0-1", "l" end,
+        luarocks_loader = luarocks_searcher,
+      }
+      rawset(ctx.loaded, "luarocks.loader", loader_record)
+
+      local denied, denied_error = adapter.trace_require(diagnostics, module, {})
+      eq(denied, nil)
+      assert(denied_error:find("allow_execution", 1, true) ~= nil)
+      eq(searcher_calls, 0)
+
+      local ok, values, trace, restored = adapter.trace_require(
+        diagnostics, module, { allow_execution = true })
+      eq(ok, true)
+      eq(values[1], "traced-rock")
+      assert(values.n == 1 or values.n == 2)
+      if values.n == 2 then eq(values[2], "fixture-loader-data") end
+      eq(searcher_calls, 1)
+      eq(restored, true)
+      eq(trace.active, false)
+      eq(trace.changed, 0)
+      eq(rawget(ctx.searchers, 1), luarocks_searcher)
+      eq(rawget(ctx.loaded, "luarocks.loader").luarocks_loader, luarocks_searcher)
+      assert(has_event(trace.events, "searcher-result"))
+      assert(has_event(trace.events, "loader-finish"))
+
+      local original_require = rawget(_G, "require")
+      rawset(_G, "require", function(name)
+        eq(name, module)
+        return "first", nil, "third", nil
+      end)
+      local tuple_ok, tuple_values, tuple_trace, tuple_restored =
+        adapter.trace_require(diagnostics, module, { allow_execution = true })
+      rawset(_G, "require", original_require)
+      eq(tuple_ok, true)
+      eq(tuple_values.n, 4)
+      eq(tuple_values[1], "first")
+      eq(tuple_values[2], nil)
+      eq(tuple_values[3], "third")
+      eq(tuple_values[4], nil)
+      eq(tuple_trace.active, false)
+      eq(tuple_restored, true)
+
+      local failed, failure_values, failure_trace, failure_restored =
+        adapter.trace_require(diagnostics, failure_module, { allow_execution = true })
+      eq(failed, false)
+      eq(failure_values.n, 1)
+      assert(type(failure_values[1]) == "string")
+      assert(failure_values[1]:find("controlled module failure", 1, true) ~= nil)
+      eq(failure_trace.active, false)
+      eq(failure_restored, true)
+      eq(rawget(ctx.searchers, 1), luarocks_searcher)
+
+      local function make_detached_searcher()
+        local loaders = {}
+        local function call_other_loaders(name)
+          for _, searcher in ipairs(loaders) do
+            if type(searcher) == "function" then return searcher(name) end
+          end
+        end
+        local searcher = function(name) return call_other_loaders(name) end
+        loaders[1] = searcher
+        return searcher
+      end
+      local detached_luarocks_searcher = make_detached_searcher()
+      rawset(ctx.searchers, 1, detached_luarocks_searcher)
+      rawset(ctx.loaded, "luarocks.loader", {
+        which = function() return nil end,
+        luarocks_loader = detached_luarocks_searcher,
+      })
+      local refused, refused_error = adapter.trace_require(
+        diagnostics, module, { allow_execution = true })
+      eq(refused, nil)
+      assert(refused_error:find("different searcher table", 1, true) ~= nil,
+        tostring(refused_error))
+      eq(diagnostics.trace_status().active, false)
+      assert(diagnostics.unregister_adapter(adapter.id))
+    end, { module, failure_module, "luarocks.loader" })
+  end)
 end

@@ -17,7 +17,7 @@ for source checks and does not require GNU tools.
 | --- | --- | --- |
 | Linux x86-64 | Shell or portable Python | The shell launcher checks ELF identity, entry points, Lua C API imports, and direct `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH` and `DT_FLAGS_1` declarations with GNU `readelf`. It does not resolve the dependency graph. |
 | Linux ARM64 | Portable Python | Identifies ELF files; export and import checks are unavailable. |
-| Nix on Linux x86-64 and ARM64 | Pinned Nix package with shell launcher | Uses pinned GNU inspection tools through `REQUIRE_LENS_TOOL_PATH`; pass the intended Lua interpreter explicitly. CI checks install, a source dependency graph, and non-execution on both architectures; it does not certify native inspection parity on ARM64. |
+| Nix on Linux x86-64 and ARM64 | Pinned Nix package with shell launcher | Uses pinned GNU inspection tools through `REQUIRE_LENS_TOOL_PATH`; pass the intended Lua interpreter explicitly. CI checks install, a source dependency graph, non-execution, and LuaRocks 3.12.2 two-tree tracing with Lua 5.4 on both architectures; it does not certify native inspection parity on ARM64. |
 | macOS x64 and ARM64 | Portable Python | Checks Mach-O architecture and file type; inspects symbols with `/usr/bin/nm`. |
 | Windows x64 and ARM64 | Portable Python | Checks PE architecture and DLL type; inspects symbols when LLVM is installed. |
 
@@ -29,7 +29,7 @@ for source checks and does not require GNU tools.
 | Portable platform matrix | Linux x64, Linux ARM64, macOS x64/ARM64, Windows x64/ARM64 | Builds PUC Lua and runs the portable archive's real-load, shadowing, init-hook, miss and native checks |
 | Portable runtime matrix | PUC Lua 5.1.5–5.5.1 on Linux x64 | Runs the extracted archive against each runtime |
 | Python compatibility | Python 3.9 and 3.14 on Linux x64 | Syntax, archive-extraction tests and a portable archive smoke test |
-| Nix package | Linux x86-64 and ARM64 with locked nixpkgs | Builds, installs to the store, resolves a store-path module graph and verifies static non-execution |
+| Nix package and LuaRocks fixture | Linux x86-64 and ARM64 with locked nixpkgs | Builds, installs to the store, verifies static non-execution, and traces a controlled LuaRocks 3.12.2 two-tree load under Lua 5.4 |
 
 The Linux x64 suite is the only full acceptance suite. It includes
 bytecode-header and compile-only source differential checks for all seven
@@ -39,8 +39,9 @@ those jobs do not establish full native-loader parity. Windows native symbol ins
 on the runner's LLVM tools, while Linux ARM64 portable inspection reports ELF
 symbol availability as unknown. GitHub-hosted job results are authoritative;
 the matrix above describes configured coverage, not proof that an unrun job
-passed. The Nix jobs verify the package and one static store-path fixture, not
-the full acceptance suite or NixOS system integration.
+passed. The Nix jobs verify the package, one static store-path fixture and the
+controlled LuaRocks integration, not the full acceptance suite or NixOS system
+integration.
 
 Both launchers apply the bounded Lua bytecode-header and source syntax checks.
 The seven-runtime differential suite verifies PUC Lua and LuaJIT on Linux

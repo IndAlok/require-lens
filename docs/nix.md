@@ -3,7 +3,8 @@
 The flake pins nixpkgs and builds the Linux shell launcher for x86-64 and
 ARM64. Its package check installs Require Lens into the Nix store, resolves a
 fixture whose Lua files also live in the store, follows one static dependency,
-and verifies that neither module body ran.
+and verifies that neither module body ran. It also runs the controlled LuaRocks
+3.12.2 two-tree loader and trace fixture with the pinned Lua 5.4 toolchain.
 
 Build and run it with a Lua interpreter from the same environment:
 
@@ -34,4 +35,6 @@ analyzer. It currently inspects the module search paths and static Lua source
 evidence available to the chosen runtime. It does not enumerate store
 references, compare arbitrary Nix environments, inspect container namespaces,
 or model every application's custom searchers. The flake check runs on Linux
-x86-64 and ARM64; other combinations are not covered by this package.
+x86-64 and ARM64; other combinations are not covered by this package. Its
+LuaRocks fixture does not certify other LuaRocks releases or application
+configurations.

@@ -40,6 +40,7 @@ grep -q '"outcome": "located"' "$work/out.json"
 [[ -s "$prefix/share/require-lens/compile-probe.lua" ]]
 [[ -s "$prefix/share/require-lens/source-deps.lua" ]]
 [[ -s "$prefix/share/doc/require-lens/examples/adapters/fennel_cache.lua" ]]
+[[ -s "$prefix/share/doc/require-lens/examples/adapters/luarocks_loader.lua" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v1.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v2.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v3.schema.json" ]]
@@ -73,6 +74,7 @@ make -C "$release_dir" uninstall PREFIX="$prefix" >/dev/null
 [[ ! -e "$prefix/bin/require-lens" ]]
 [[ ! -e "$prefix/share/require-lens/require-lens.lua" ]]
 [[ ! -e "$prefix/share/doc/require-lens/examples/adapters/fennel_cache.lua" ]]
+[[ ! -e "$prefix/share/doc/require-lens/examples/adapters/luarocks_loader.lua" ]]
 [[ ! -e "$prefix/share/require-lens/compile-probe.lua" ]]
 [[ ! -e "$prefix/share/require-lens/source-deps.lua" ]]
 printf 'verify-release: PASS\n'

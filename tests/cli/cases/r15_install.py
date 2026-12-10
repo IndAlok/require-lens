@@ -56,6 +56,11 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     installed_adapter = (prefix / "share/doc/require-lens/examples/adapters/"
                          "fennel_cache.lua")
     assert installed_adapter.is_file()
+    installed_luarocks_adapter = (
+        prefix / "share/doc/require-lens/examples/adapters/luarocks_loader.lua")
+    assert installed_luarocks_adapter.is_file()
+    assert (installed_luarocks_adapter.read_bytes()
+            == (REPO / "examples/adapters/luarocks_loader.lua").read_bytes())
     installed_schema = (prefix / "share/doc/require-lens/docs/schemas/"
                         "require-lens-report-v1.schema.json")
     installed_schema_v2 = (prefix / "share/doc/require-lens/docs/schemas/"
@@ -103,6 +108,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert not (prefix / "share/require-lens/compile-probe.lua").exists()
     assert not (prefix / "share/require-lens/source-deps.lua").exists()
     assert not installed_adapter.exists()
+    assert not installed_luarocks_adapter.exists()
     assert not installed_schema.exists()
     assert not installed_schema_v2.exists()
     assert not installed_schema_v3.exists()
@@ -125,6 +131,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
 
     assert (release_dir / "examples/ci/check-module.sh").is_file()
     assert (release_dir / "examples/adapters/fennel_cache.lua").is_file()
+    assert (release_dir / "examples/adapters/luarocks_loader.lua").is_file()
     assert (release_dir / "examples/fennel/cache_searcher.lua").is_file()
     assert (release_dir / "docs/schemas/require-lens-report-v1.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-report-v2.schema.json").is_file()
@@ -138,5 +145,6 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
             == (REPO / "src/diagnostics.lua").read_bytes())
     assert (tar_prefix / "share/doc/require-lens/examples/ci/check-module.sh").is_file()
     assert (tar_prefix / "share/doc/require-lens/examples/adapters/fennel_cache.lua").is_file()
+    assert (tar_prefix / "share/doc/require-lens/examples/adapters/luarocks_loader.lua").is_file()
     subcases.append({"id": "R15.tarball", "status": "pass",
                      "detail": "tarball install and CI example"})

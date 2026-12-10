@@ -54,6 +54,9 @@ Add `$HOME/.local/bin` to `PATH` to run `require-lens` by name.
 For a pinned Linux package and development shell on Nix x86-64 or ARM64, see
 the [Nix guide](docs/nix.md).
 
+For LuaRocks loader and multiple-tree diagnostics, see the
+[LuaRocks guide](docs/luarocks.md).
+
 Use the portable ZIP on macOS, Windows, or Linux without GNU inspection tools.
 It runs with Python 3.9+ and the Lua versions listed in the
 [runtime matrix](docs/platform-support.md). See
@@ -136,6 +139,7 @@ provides `make install` and `make uninstall`.
 
 - [Platform support](docs/platform-support.md)
 - [Nix and isolated environments](docs/nix.md)
+- [LuaRocks loaders and trees](docs/luarocks.md)
 - [CI example](docs/ci.md)
 - [Report schema](docs/report-schema.md)
 - [Limits and Linux tool requirements](docs/limits.md)
