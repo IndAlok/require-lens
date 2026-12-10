@@ -18,3 +18,7 @@ This is a deterministic smoke fuzzer, not coverage-guided fuzzing. It does not
 establish safety for arbitrary-size files or replace longer fuzz campaigns.
 The portable archive tests separately exercise malformed native headers and
 archive extraction boundaries. See [CI](ci.md) for the hosted matrix.
+
+The pinned Neovim adapter integration can be run with `make test-neovim`. It
+downloads official Linux x86-64 archives for Neovim 0.12.6 and 0.13.0, checks
+their SHA-256 digests, then runs clean headless runtimepath and loader fixtures.

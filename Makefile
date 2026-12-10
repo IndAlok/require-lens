@@ -25,7 +25,7 @@ FENNEL_ARCHIVE := fennel-$(FENNEL_REV).tar.gz
 FENNEL_DIR := $(DEPS)/fennel-1.6.1
 LPEG_1_1_0_SHA := 4b155d67d2246c1ffa7ad7bc466c1ea899bbc40fef0257cc9c03cecbaed4352a
 
-.PHONY: help bootstrap build test test-matrix test-fennel demo demo-fennel dist install uninstall verify-release fennel
+.PHONY: help bootstrap build test test-matrix test-fennel test-neovim demo demo-fennel dist install uninstall verify-release fennel
 
 help:
 	@printf '%s\n' \
@@ -35,6 +35,7 @@ help:
 	  '  make test                 fast deterministic unit/property/CLI suite' \
 	  '  make test-matrix          all acceptance cases on all pinned interpreters' \
 	  '  make test-fennel          run the pinned Fennel integration on Lua 5.4' \
+	  '  make test-neovim          test adapters on pinned Neovim releases' \
 	  '  make demo                 show a native module ABI mismatch' \
 	  '  make demo-fennel          run the Fennel searcher/cache demonstration' \
 	  '  make dist                 versioned tarball and SHA256SUMS' \
@@ -87,6 +88,9 @@ test-matrix: build fennel
 
 test-fennel: fennel
 	@python3 tests/fennel/test_fennel.py --lua $(DEPS)/lua-5.4.8/bin/lua
+
+test-neovim:
+	@tools/test-neovim.sh
 
 demo:
 	@examples/lpeg/demo.sh

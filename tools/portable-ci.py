@@ -135,6 +135,9 @@ def smoke(lua, extracted, tmp):
     launcher = extracted / "bin/require-lens.py"
     diagnostics = extracted / "share/require-lens/diagnostics.lua"
     adapter = extracted / "examples/adapters/fennel_cache.lua"
+    neovim_adapter = extracted / "examples/adapters/neovim.lua"
+    if not neovim_adapter.is_file():
+        raise ValueError("portable archive is missing the Neovim adapter")
     first, second = tmp / "app space", tmp / "installed"
     cwd = tmp / "outside"
     for directory in (first, second, cwd):

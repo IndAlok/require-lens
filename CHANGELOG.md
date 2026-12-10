@@ -19,6 +19,8 @@
   resolution and non-execution checks on x86-64 and ARM64.
 - Added a cooperative LuaRocks loader adapter and a pinned two-tree fixture
   that compares manifest evidence, effective paths and traced `require` results.
+- Added a cooperative Neovim adapter for runtimepath candidates, package state
+  and authorized load traces, tested against Neovim 0.12.6 and 0.13.0.
 - Clarified the `package.searchpath` comparison and Lua 5.4 source-versus-binary
   compatibility example.
 

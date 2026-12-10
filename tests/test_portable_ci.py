@@ -113,6 +113,7 @@ class PortablePackageTests(unittest.TestCase):
                 readme = root + "/docs/report-schema.md"
                 adapter = root + "/examples/adapters/fennel_cache.lua"
                 luarocks_adapter = root + "/examples/adapters/luarocks_loader.lua"
+                neovim_adapter = root + "/examples/adapters/neovim.lua"
                 compiler = root + "/share/require-lens/compile-probe.lua"
                 source_deps = root + "/share/require-lens/source-deps.lua"
                 self.assertIn(schema, names)
@@ -123,6 +124,7 @@ class PortablePackageTests(unittest.TestCase):
                 self.assertIn(readme, names)
                 self.assertIn(adapter, names)
                 self.assertIn(luarocks_adapter, names)
+                self.assertIn(neovim_adapter, names)
                 self.assertIn(compiler, names)
                 self.assertIn(source_deps, names)
                 self.assertIn(b"schemas/require-lens-report-v1.schema.json",
