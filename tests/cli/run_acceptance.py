@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rl_harness import LUA_VERSIONS, REPO, Result, SkipCase  # noqa: E402
 
-ALL_CASES = [f"r{i:02d}" for i in range(1, 26)]
+ALL_CASES = [f"r{i:02d}" for i in range(1, 27)]
 FAST_CASES = ["r01", "r02", "r03", "r04", "r05", "r06", "r14"]
 CASE_MODULES = {
     path.stem.split("_")[0]: path.stem

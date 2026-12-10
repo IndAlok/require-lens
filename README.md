@@ -176,6 +176,7 @@ provides `make install` and `make uninstall`.
 - [Fennel searcher and cache example](docs/fennel.md)
 - [Lua bytecode checks](docs/bytecode.md)
 - [Lua source checks](docs/source-analysis.md)
+- [Native Lua API hints](docs/abi-diagnostics.md)
 - [Security model](docs/security.md)
 - [ABI demo](docs/demo.md)
 - [Testing and parser fuzz smoke](docs/testing.md)

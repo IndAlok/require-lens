@@ -494,6 +494,61 @@ T.test("U14 finding codes and canonical order", function()
   assert(rules.ABI_RULES[2].versions["Lua 5.1"])
   assert(rules.ABI_RULES[2].versions["Lua 5.2"])
   assert(rules.ABI_RULES[2].versions["Lua 5.3"])
+  eq(#rules.ABI_API_RULES, 14)
+  local api_rules = {}
+  for _, rule in ipairs(rules.ABI_API_RULES) do api_rules[rule.import] = rule end
+  assert(api_rules.lua_getfenv.versions["Lua 5.2"])
+  assert(api_rules.lua_getfenv.versions["Lua 5.5"])
+  assert(api_rules.lua_getfenv.versions["Lua 5.1"] == nil)
+  assert(api_rules.lua_getuservalue.versions["Lua 5.4"])
+  assert(api_rules.lua_getuservalue.versions["Lua 5.3"] == nil)
+  assert(api_rules.lua_getuservalue.versions["Lua 5.1"])
+  assert(api_rules.lua_resetthread.versions["Lua 5.5"])
+  assert(api_rules.lua_resetthread.versions["Lua 5.4"] == nil)
+  assert(api_rules.lua_resetthread.versions["Lua 5.1"])
+end)
+
+T.test("U58 portable symbol evidence stays a PUC-only hypothesis", function()
+  local path = "/tmp/libfixture.so"
+  local resolution = {
+    selected_kind = "selected",
+    selected = { stage = "c", path = path },
+    winner = { stage = "c", path = path, template_index = 1,
+      class = { kind = "regular", size = 128 } },
+    candidates = { { stage = "c", path = path, state = "selected" } },
+    limits = {}, relevant_limits = {}, entry_point = "luaopen_fixture",
+  }
+  local ctx = { name = "fixture", version = "Lua 5.3", executable = "/lua",
+    path = "", cpath = "", config = { dirsep = "/", sep = ";", mark = "?",
+      igmark = "-" }, loaded = {}, preload = {} }
+  local function adapter()
+    local value = fake.new()
+    function value:native_identity()
+      return "symbols", "fixture|luaopen_fixture|lua_getfenv"
+    end
+    return value
+  end
+  local report = rules.diagnose(ctx, resolution, adapter(), {
+    family = "PUC Lua", version = "Lua 5.3",
+  })
+  eq(report.outcome, "uncertain")
+  eq(report.selected.path, path)
+  local evidence
+  for _, item in ipairs(report.findings) do
+    if item.code == "ABI_IMPORT_HINT" then evidence = item.evidence end
+  end
+  assert(evidence and evidence:find("lua_getfenv", 1, true))
+  assert(evidence:find("dependency or custom runtime may provide", 1, true))
+  local jit_ctx = {}
+  for key, value in pairs(ctx) do jit_ctx[key] = value end
+  jit_ctx.version = "Lua 5.1"
+  local jit_report = rules.diagnose(jit_ctx, resolution, adapter(), {
+    family = "LuaJIT", version = "Lua 5.3",
+  })
+  eq(jit_report.outcome, "located")
+  for _, item in ipairs(jit_report.findings) do
+    assert(item.code ~= "ABI_IMPORT_HINT")
+  end
 end)
 
 T.test("U22 native inspection commands are time bounded", function()

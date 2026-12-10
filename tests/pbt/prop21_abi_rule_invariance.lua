@@ -28,16 +28,26 @@ local labels = {
   "modules/5.3/lpeg.so", "modules/5.4/lpeg.so", "old/lpeg-1.0.so",
   "new/lpeg-2.0.so", "misleading/Lua 5.4/lpeg.so", "plain/lpeg.so",
 }
+local imports, seen_imports = {}, {}
+for _, group in ipairs({ rules.ABI_RULES, rules.ABI_API_RULES }) do
+  for _, rule in ipairs(group) do
+    if not seen_imports[rule.import] then
+      seen_imports[rule.import] = true
+      imports[#imports + 1] = rule.import
+    end
+  end
+end
 
 return {
-  name = "property 21: ABI rules ignore weak imports and path labels",
+  name = "property 21: ABI evidence follows symbols, bindings, runtimes, and paths",
   run = function(pbt)
     pbt.check("prop21", {
       pbt.oneof({ "GLOBAL", "WEAK", "LOCAL" }),
-      pbt.oneof({ "lua_newuserdata", "lua_newuserdatauv" }),
+      pbt.oneof(imports),
       pbt.oneof(labels),
-      pbt.oneof({ "Lua 5.3", "Lua 5.4", "Lua 5.5" }),
-    }, 100, function(binding, import_name, label, version)
+      pbt.oneof({ "Lua 5.1", "Lua 5.2", "Lua 5.3", "Lua 5.4", "Lua 5.5" }),
+      pbt.oneof({ "PUC Lua", "LuaJIT" }),
+    }, 300, function(binding, import_name, label, version, family)
       local path = "/tmp/" .. label
       local resolution = {
         selected_kind = "selected",
@@ -59,14 +69,24 @@ return {
         config = { dirsep = "/", sep = ";", mark = "?", igmark = "-" },
         loaded = {}, preload = {},
       }
-      local report = rules.diagnose(ctx, resolution, adapter, { self_id = self_id })
+      local report = rules.diagnose(ctx, resolution, adapter, {
+        self_id = self_id, family = family,
+      })
       local abi = false
       for _, finding in ipairs(report.findings) do
         if finding.code == "ABI_IMPORT_HINT" then abi = true end
       end
-      local expected = binding == "GLOBAL"
-        and ((version ~= "Lua 5.3" and import_name == "lua_newuserdata")
-          or (version == "Lua 5.3" and import_name == "lua_newuserdatauv"))
+      local expected = false
+      if binding == "GLOBAL" then
+        for _, rule in ipairs(rules.ABI_RULES) do
+          if rule.import == import_name and rule.versions[version] then expected = true end
+        end
+        if family == "PUC Lua" then
+          for _, rule in ipairs(rules.ABI_API_RULES) do
+            if rule.import == import_name and rule.versions[version] then expected = true end
+          end
+        end
+      end
       assert(abi == expected, "ABI rule fired for the wrong token/binding/label")
     end)
   end,

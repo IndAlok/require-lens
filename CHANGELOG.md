@@ -29,6 +29,9 @@
   integration for code-cache on/off behavior, custom searchers and load traces.
 - Clarified the `package.searchpath` comparison and Lua 5.4 source-versus-binary
   compatibility example.
+- Expanded native API mismatch hints with a targeted PUC Lua 5.1–5.5 symbol
+  history and compiled fixtures for removed and renamed imports. Results remain
+  hypotheses when a dependency or custom runtime could provide the symbol.
 
 ## 1.0.0
 

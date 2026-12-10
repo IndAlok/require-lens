@@ -44,6 +44,59 @@ M.ABI_RULES = {
   },
 }
 
+local function puc_versions_from(first_missing)
+  local versions = {}
+  for minor = first_missing, 5 do versions["Lua 5." .. minor] = true end
+  return versions
+end
+
+local function api_rule(import, versions, note)
+  return {
+    import = import,
+    versions = versions,
+    note = note,
+  }
+end
+
+local function api_import_evidence(rule, ctx, path, prefix)
+  return "Likely C API mismatch. The " .. prefix .. "'" .. path .. "' has a strong "
+    .. "undefined import of " .. rule.import .. ". " .. rule.note .. " A source-level "
+    .. "compatibility macro, when available, affects code rebuilt against those headers; "
+    .. "it does not change this binary's import. A dependency or custom runtime may "
+    .. "provide the symbol, and provider resolution was not established. This is a "
+    .. "hypothesis, not an identified header version for " .. ctx.version .. "."
+end
+
+-- Targeted PUC Lua symbol removals/renames, checked against the pinned upstream
+-- headers and compiled libraries. This is evidence for hypotheses, not a full
+-- ABI catalogue; dependencies and custom runtimes may provide these symbols.
+M.ABI_API_RULES = {
+  api_rule("lua_getfenv", puc_versions_from(2),
+    "PUC Lua 5.2 removed the function-environment API."),
+  api_rule("lua_setfenv", puc_versions_from(2),
+    "PUC Lua 5.2 removed the function-environment API."),
+  api_rule("lua_cpcall", puc_versions_from(2),
+    "PUC Lua 5.2 replaced this exported call with a compatibility macro."),
+  api_rule("lua_equal", puc_versions_from(2), "PUC Lua 5.2 replaced this export with lua_compare."),
+  api_rule("lua_lessthan", puc_versions_from(2), "PUC Lua 5.2 replaced this export with lua_compare."),
+  api_rule("lua_objlen", puc_versions_from(2), "PUC Lua 5.2 replaced this export with lua_rawlen."),
+  api_rule("lua_call", puc_versions_from(2), "PUC Lua 5.2 moved this call to lua_callk."),
+  api_rule("lua_pcall", puc_versions_from(2), "PUC Lua 5.2 moved this call to lua_pcallk."),
+  api_rule("lua_yield", puc_versions_from(2), "PUC Lua 5.2 moved this call to lua_yieldk."),
+  api_rule("luaL_register", puc_versions_from(2),
+    "PUC Lua 5.2 made luaL_register a source-level macro."),
+  api_rule("luaL_openlib", puc_versions_from(4), "PUC Lua 5.4 removed luaL_openlib."),
+  api_rule("lua_getuservalue", {
+    ["Lua 5.1"] = true, ["Lua 5.4"] = true, ["Lua 5.5"] = true,
+  }, "PUC Lua 5.4 maps rebuilt calls to lua_getiuservalue."),
+  api_rule("lua_setuservalue", {
+    ["Lua 5.1"] = true, ["Lua 5.4"] = true, ["Lua 5.5"] = true,
+  }, "PUC Lua 5.4 maps rebuilt calls to lua_setiuservalue."),
+  api_rule("lua_resetthread", {
+    ["Lua 5.1"] = true, ["Lua 5.2"] = true, ["Lua 5.3"] = true, ["Lua 5.5"] = true,
+  }, "PUC Lua 5.5 maps rebuilt calls to lua_closethread."),
+}
+
 local function searcher_name(stage)
   if stage == "c" then return "direct C searcher" end
   if stage == "croot" then return "all-in-one C searcher" end
@@ -625,6 +678,17 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
             "Check the Lua headers and runtime library used to build this module.")
         end
       end
+      if runtime.family == "PUC Lua" then
+        for _, rule in ipairs(M.ABI_API_RULES) do
+          if rule.versions[ctx.version] and imported[rule.import] then
+            result.uncertain = true
+            finding("ABI_IMPORT_HINT", "likely",
+              api_import_evidence(rule, ctx, path, prefix),
+              "Check the target runtime's actual exports and linked providers. Rebuild "
+                .. "against its headers if no compatible provider supplies this symbol.")
+          end
+        end
+      end
       return result
     end
     result.proven_failure = status == "mismatch"
@@ -706,6 +770,7 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
   end
 
   local wanted = { ["lua_newuserdata"] = true, ["lua_newuserdatauv"] = true }
+  for _, rule in ipairs(M.ABI_API_RULES) do wanted[rule.import] = true end
   wanted[resolution.entry_point] = true
   if resolution.fallback_entry_point ~= nil then
     wanted[resolution.fallback_entry_point] = true
@@ -810,6 +875,22 @@ inspect_native = function(ctx, resolution, adapter, runtime, winner, prefix)
           finding("ABI_IMPORT_HINT", "likely", evidence,
             "Rebuild " .. module_label(ctx.name) .. " with the headers for this "
               .. "interpreter and rerun the check.")
+        end
+      end
+    end
+  end
+
+  if runtime.family == "PUC Lua" then
+    for _, rule in ipairs(M.ABI_API_RULES) do
+      if rule.versions[ctx.version] then
+        for _, row in ipairs(parsed.rows) do
+          if row.name == rule.import and elf.is_strong_undefined_import(row) then
+            result.uncertain = true
+            finding("ABI_IMPORT_HINT", "likely",
+              api_import_evidence(rule, ctx, path, prefix),
+              "Check the target runtime's actual exports and linked providers. Rebuild "
+                .. "against its headers if no compatible provider supplies this symbol.")
+          end
         end
       end
     end
