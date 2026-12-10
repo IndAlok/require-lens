@@ -126,11 +126,12 @@
               with open(sys.argv[2], "w", encoding="utf-8") as output:
                   json.dump(snapshot, output)
               PYTHON
+              status=0
               LUA_INIT="local f=assert(io.open('$TMPDIR/init-ran','w')); f:close()" \
                 "$out/bin/require-lens" --lua ${lua}/bin/lua \
                   --compare-snapshots "$TMPDIR/before.json" "$TMPDIR/after.json" \
                   --format json --redact > "$TMPDIR/comparison.json" || status=$?
-              test "${status:-0}" -eq 1
+              test "$status" -eq 1
               python3 - "$TMPDIR/comparison.json" <<'PYTHON'
               import json
               import pathlib
