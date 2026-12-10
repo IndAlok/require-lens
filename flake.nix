@@ -47,12 +47,12 @@
             dontConfigure = true;
             buildPhase = ''
               runHook preBuild
-              make build LUA=${lua}/bin/lua
+              LUA=${lua}/bin/lua bash tools/bundle.sh
               runHook postBuild
             '';
             installPhase = ''
               runHook preInstall
-              make install PREFIX="$out"
+              bash tools/install.sh install "$out"
               runHook postInstall
             '';
             postInstall = ''
