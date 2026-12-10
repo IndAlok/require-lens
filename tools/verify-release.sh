@@ -79,7 +79,10 @@ env -i LC_ALL=C PATH="/usr/bin:/bin" "$lua54" "$work/context-snapshot.lua" \
   "$prefix/share/require-lens/diagnostics.lua" "$work/other cwd" > "$work/context-snapshot.json"
 grep -q '"schema_version":2' "$work/context-snapshot.json"
 grep -q '"redacted":true' "$work/context-snapshot.json"
-! grep -Fq "$work/other cwd" "$work/context-snapshot.json"
+if grep -Fq "$work/other cwd" "$work/context-snapshot.json"; then
+  printf 'redacted context snapshot exposed the installation path\n' >&2
+  exit 1
+fi
 
 python3 - "$work/snapshot.json" "$work/snapshot-changed.json" <<'PY'
 import json
