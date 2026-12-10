@@ -34,7 +34,9 @@
   hypotheses when a dependency or custom runtime could provide the symbol.
 - Added a bounded Linux ELF check for direct dependency candidates under
   embedded absolute and `$ORIGIN` paths. Reports distinguish candidates from
-  actual loader selection and list the uninspected search mechanisms.
+  actual loader selection and list the uninspected search mechanisms. Empty
+  whole path tags are distinguished from empty search-list components; repeated
+  active tags remain uncertain.
 
 ## 1.0.0
 

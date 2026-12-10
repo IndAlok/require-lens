@@ -304,6 +304,34 @@ T.test("U59 embedded ELF dependency candidates preserve uncertainty", function()
   assert(relative.dependencies[1].reason:find("no absolute embedded", 1, true))
   assert(#relative.limitations > 0)
 
+  local empty_tag = elf.embedded_dependency_candidates({
+    ok = true, needed = { "libfallback.so" },
+    rpath = { "/old/path" }, runpath = { "" },
+  }, "/opt/app/module.so")
+  eq(empty_tag.search_tag, "DT_RUNPATH")
+  eq(#empty_tag.dependencies[1].candidate_paths, 0)
+  assert(empty_tag.limitations[1]:find("empty embedded path tag", 1, true))
+
+  local empty_component = elf.embedded_dependency_candidates({
+    ok = true, needed = { "libone.so" }, rpath = { "/first::/last" }, runpath = {},
+  }, "/opt/app/module.so")
+  eq(empty_component.dependencies[1].candidate_paths[1], "/first/libone.so")
+  eq(empty_component.dependencies[1].candidate_paths[2], "/last/libone.so")
+  assert(empty_component.limitations[1]:find("process working directory", 1, true))
+
+  local semicolon = elf.embedded_dependency_candidates({
+    ok = true, needed = { "libone.so" }, rpath = {}, runpath = { "/first;/last" },
+  }, "/opt/app/module.so")
+  eq(semicolon.dependencies[1].candidate_paths[1], "/first;/last/libone.so")
+
+  local repeated_tags = elf.embedded_dependency_candidates({
+    ok = true, needed = { "libambiguous.so" },
+    rpath = { "/old" }, runpath = { "/first", "/second" },
+  }, "/opt/app/module.so")
+  eq(repeated_tags.search_tag, "DT_RUNPATH")
+  eq(#repeated_tags.dependencies[1].candidate_paths, 0)
+  assert(repeated_tags.limitations[1]:find("multiple DT_RUNPATH tags", 1, true))
+
   local empty_path = elf.parse_dynamic({ ok = true, status = 0, output = table.concat({
     "Dynamic section at offset 0x0 contains 1 entries:",
     " 0x000000000000000f (RPATH) Library rpath: []",

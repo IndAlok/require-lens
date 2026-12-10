@@ -214,8 +214,12 @@ local function embedded_dependency_note(parsed, object_path, adapter)
   end
   if #lines == 0 then return "" end
   if omitted or analysis.truncated then lines[#lines + 1] = "<candidate list limited>" end
-  if #analysis.limitations > 0 then
-    lines[#lines + 1] = "some embedded paths were not expanded"
+  for index, reason in ipairs(analysis.limitations) do
+    if index > 4 then
+      lines[#lines + 1] = "additional embedded path limitations omitted"
+      break
+    end
+    lines[#lines + 1] = "limitation: " .. util.to_display(reason)
   end
   return " Embedded provider candidates (" .. analysis.search_tag .. ", static only): "
     .. table.concat(lines, "; ") .. ". Environment paths, loader-cache/default/hwcaps "

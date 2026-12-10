@@ -142,6 +142,33 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     subcases.append({"id": "R12.n", "status": "pass",
                      "detail": "missing embedded provider is reported without claiming global absence"})
 
+    empty_runpath_dir = tmp / "empty-runpath"
+    empty_runpath_dir.mkdir()
+    shutil.copy2(dependency_library, empty_runpath_dir / "liblensdep.so")
+    empty_runpath_module = empty_runpath_dir / "demo.so"
+    build_c_module(version, module_source, empty_runpath_module, ldflags=[
+        "-L", str(empty_runpath_dir), "-Wl,--no-as-needed", "-llensdep", "-Wl,-rpath,",
+    ])
+    empty_dynamic = subprocess.run(["readelf", "--wide", "--dynamic", "--",
+                                    str(empty_runpath_module)], check=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert b"Library runpath: []" in empty_dynamic.stdout
+    empty_cpath = str(empty_runpath_dir / "?.so")
+    empty_report_proc = lens(version, "demo", lua_path=empty_path, cpath=empty_cpath,
+                             cwd=empty_runpath_dir, fmt="json")
+    assert empty_report_proc.returncode == 0, empty_report_proc.stderr.decode()
+    empty_report = parse_json_report(empty_report_proc)
+    empty_evidence = findings(empty_report)["C_FILE"]["evidence"]
+    assert "empty embedded path tag was omitted" in empty_evidence, empty_evidence
+    assert f"{empty_runpath_dir / 'liblensdep.so'}:" not in empty_evidence
+    assert empty_report["outcome"] == "located"
+    empty_oracle = oracle(version, 'require("demo")', cwd=empty_runpath_dir,
+                          env_extra={"LUA_PATH": empty_path, "LUA_CPATH": empty_cpath})
+    assert empty_oracle.returncode != 0
+    assert b"liblensdep.so" in empty_oracle.stderr + empty_oracle.stdout
+    subcases.append({"id": "R12.o", "status": "pass",
+                     "detail": "empty RUNPATH is not mistaken for a working-directory search"})
+
     redacted = lens(version, "demo", lua_path=empty_path, cpath=cpath, cwd=tmp,
                     extra_args=["--redact"])
     assert redacted.returncode == 0, redacted.stderr.decode("utf-8", "replace")

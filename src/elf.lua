@@ -477,11 +477,11 @@ function M.embedded_dependency_candidates(dynamic, object_path)
     return { ok = false, reason = "ELF dynamic metadata is unavailable" }
   end
   local origin = absolute_directory(object_path)
-  local raw_paths, search_tag = {}, "none"
+  local active_paths, search_tag = {}, "none"
   if #dynamic.runpath > 0 then
-    raw_paths, search_tag = dynamic.runpath, "DT_RUNPATH"
+    active_paths, search_tag = dynamic.runpath, "DT_RUNPATH"
   elseif #dynamic.rpath > 0 then
-    raw_paths, search_tag = dynamic.rpath, "DT_RPATH"
+    active_paths, search_tag = dynamic.rpath, "DT_RPATH"
   end
 
   local result = {
@@ -492,25 +492,35 @@ function M.embedded_dependency_candidates(dynamic, object_path)
     if #result.limitations < 12 then result.limitations[#result.limitations + 1] = message end
   end
 
+  local raw_paths = active_paths
+  if #active_paths > 1 then
+    raw_paths = {}
+    limitation("multiple " .. search_tag .. " tags were present; the active entry is not established")
+  end
+
   local directories, directory_seen = {}, {}
   for _, raw_path in ipairs(raw_paths) do
-    for _, raw_directory in ipairs(split_path_list(raw_path)) do
-      if #directories >= EMBEDDED_DIRECTORY_LIMIT then
-        result.truncated = true
-        limitation("embedded path directory limit reached")
-        break
-      end
-      if raw_directory == "" then
-        limitation("an empty embedded path component depends on the process working directory")
-      else
-        local expanded, reason = replace_origin_tokens(raw_directory, origin)
-        if expanded == nil then
-          limitation(reason)
-        elseif expanded:sub(1, 1) ~= "/" then
-          limitation("relative embedded paths depend on the process working directory")
-        elseif not directory_seen[expanded] then
-          directory_seen[expanded] = true
-          directories[#directories + 1] = expanded
+    if raw_path == "" then
+      limitation("an empty embedded path tag was omitted; loader-specific behavior is not modeled")
+    else
+      for _, raw_directory in ipairs(split_path_list(raw_path)) do
+        if #directories >= EMBEDDED_DIRECTORY_LIMIT then
+          result.truncated = true
+          limitation("embedded path directory limit reached")
+          break
+        end
+        if raw_directory == "" then
+          limitation("an empty embedded path component depends on the process working directory")
+        else
+          local expanded, reason = replace_origin_tokens(raw_directory, origin)
+          if expanded == nil then
+            limitation(reason)
+          elseif expanded:sub(1, 1) ~= "/" then
+            limitation("relative embedded paths depend on the process working directory")
+          elseif not directory_seen[expanded] then
+            directory_seen[expanded] = true
+            directories[#directories + 1] = expanded
+          end
         end
       end
     end

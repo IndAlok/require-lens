@@ -14,15 +14,21 @@ Require Lens does not currently resolve transitive native dependencies.
 The scan does not inspect `LD_LIBRARY_PATH`, the loader cache, default or
 hardware-capability directories, secure-execution state, or libc-specific
 behavior. Relative paths and dynamic tokens other than `$ORIGIN` are left
-unresolved. Symlink targets are not canonicalized for `$ORIGIN` expansion.
-Inspection limits appear in the report.
+unresolved. An empty complete path tag is not turned into a current-directory
+candidate; empty components inside a non-empty colon-separated list are
+reported as working-directory dependent. This matches glibc's `dl-load.c`
+handling of empty RPATH/RUNPATH values, but is not asserted for every Linux
+loader. Symlink targets are not canonicalized for `$ORIGIN` expansion.
+Repeated active RPATH/RUNPATH tags are left unresolved because the selected
+entry is not established. Inspection limits appear in the report.
 
 For glibc, `ld.so` searches an object's `DT_RPATH` only when it has no
 `DT_RUNPATH`, then considers `LD_LIBRARY_PATH`, then `DT_RUNPATH`, the loader
 cache, and default paths. `DT_RUNPATH` applies to direct dependencies, while
 `DT_RPATH` can affect descendants. Secure-execution mode can ignore
 `LD_LIBRARY_PATH`. These rules do not describe every Linux dynamic loader; see
-the [Linux `ld.so(8)` manual](https://manpages.debian.org/testing/manpages/ld.so.8.en.html).
+the [Linux `ld.so(8)` manual](https://manpages.debian.org/testing/manpages/ld.so.8.en.html)
+and glibc's [`elf/dl-load.c`](https://github.com/bminor/glibc/blob/master/elf/dl-load.c#L3124-L3184).
 
 An outcome of `located` means the Lua search model selected a module path. It
 does not mean the module's native dependencies will load successfully. The
