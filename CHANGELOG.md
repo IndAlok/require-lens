@@ -15,6 +15,8 @@
 - Added direct dependency resolution in schema v3 and an opt-in, depth-limited
   recursive graph in schema v4. Child Lua files are compile-checked without
   running their chunks; node, edge, source-scan, and depth limits are reported.
+- Added a pinned Linux Nix package and development shell with store-path
+  resolution and non-execution checks on x86-64 and ARM64.
 - Clarified the `package.searchpath` comparison and Lua 5.4 source-versus-binary
   compatibility example.
 
