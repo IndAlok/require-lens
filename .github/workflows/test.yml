@@ -119,9 +119,9 @@ jobs:
       - name: Validate report schema against real CLI output
         run: python tests/test_report_schema.py --lua .deps/lua-5.4.8/bin/lua
       - name: Run Linux performance benchmarks
-        run: >-
-          python tools/benchmark.py --lua .deps/lua-5.4.8/bin/lua
-          --repetitions 3 --format json --output build/benchmark-results.json
+        run: |
+          python tools/benchmark.py --lua "$GITHUB_WORKSPACE/.deps/lua-5.4.8/bin/lua" \
+            --repetitions 3 --format json --output build/benchmark-results.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
