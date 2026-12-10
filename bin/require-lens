@@ -7,7 +7,7 @@ PROGRAM=require-lens
 
 print_usage() {
   cat <<'EOF'
-Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--redact] [--dependency-graph] MODULE
+Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--redact] [--dependency-graph] [--dependency-graph-depth 1|2|3] MODULE
 
 Explain how a fresh stock Lua process would resolve one module.
 
@@ -16,6 +16,7 @@ Options:
   --format FORMAT  text (default) or json
   --redact         Redact paths and recognized secret values before sharing
   --dependency-graph  Resolve direct literal require calls from selected source
+  --dependency-graph-depth N  Resolve literal dependencies recursively to depth 1-3
   -h, --help       Show this help and exit 0
       --version    Show the version and exit 0
   --               End options; the next argument is the module name

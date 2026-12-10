@@ -29,7 +29,7 @@ The workflow runs five required checks before building release artifacts:
   evidence against both launchers without invoking module chunks.
 - Portable archive smoke tests on Linux x64/ARM64, macOS x64/ARM64 and Windows
   x64/ARM64, using a representative Lua version on each platform.
-- Draft 2020-12 schema checks against actual v1, v2 and v3 JSON emitted by both
+- Draft 2020-12 schema checks against actual v1, v2, v3 and v4 JSON emitted by both
   launchers, and cooperative snapshot, adapter, searcher-trace, and load-trace
   behavior from the packaged diagnostics library on each configured runtime.
   Cases include redacted reports, invalid-byte paths, source dependencies,

@@ -108,6 +108,7 @@ class PortablePackageTests(unittest.TestCase):
                 schema = root + "/docs/schemas/require-lens-report-v1.schema.json"
                 schema_v2 = root + "/docs/schemas/require-lens-report-v2.schema.json"
                 schema_v3 = root + "/docs/schemas/require-lens-report-v3.schema.json"
+                schema_v4 = root + "/docs/schemas/require-lens-report-v4.schema.json"
                 snapshot_schema = root + "/docs/schemas/require-lens-snapshot-v1.schema.json"
                 readme = root + "/docs/report-schema.md"
                 adapter = root + "/examples/adapters/fennel_cache.lua"
@@ -116,6 +117,7 @@ class PortablePackageTests(unittest.TestCase):
                 self.assertIn(schema, names)
                 self.assertIn(schema_v2, names)
                 self.assertIn(schema_v3, names)
+                self.assertIn(schema_v4, names)
                 self.assertIn(snapshot_schema, names)
                 self.assertIn(readme, names)
                 self.assertIn(adapter, names)

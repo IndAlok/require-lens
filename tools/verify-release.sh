@@ -43,6 +43,7 @@ grep -q '"outcome": "located"' "$work/out.json"
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v1.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v2.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v3.schema.json" ]]
+[[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-report-v4.schema.json" ]]
 [[ -s "$prefix/share/doc/require-lens/docs/schemas/require-lens-snapshot-v1.schema.json" ]]
 
 cat > "$work/snapshot.lua" <<'LUA'

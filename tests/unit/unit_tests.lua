@@ -457,6 +457,13 @@ T.test("U13 CLI argument parsing", function()
   eq(parsed.dependency_graph, true)
   eq(parsed.source_dependencies, true)
   parsed = require("main").parse_args({
+    "--dependency-graph-depth", "2", "--lua=/opt/lua", "a.b",
+  })
+  eq(parsed.dependency_graph, true)
+  eq(parsed.source_dependencies, true)
+  eq(parsed.dependency_graph_depth, 2)
+  eq(parsed.recursive_dependency_graph, true)
+  parsed = require("main").parse_args({
     "--format=text", "--lua=/opt/lua", "--", "-odd.name",
   })
   eq(parsed.module, "-odd.name")
@@ -469,6 +476,13 @@ T.test("U13 CLI argument parsing", function()
     { "--lua", "/x", "--source-dependencies", "--source-dependencies", "a" }))
   assert(not pcall(require("main").parse_args,
     { "--lua", "/x", "--dependency-graph", "--dependency-graph", "a" }))
+  for _, depth in ipairs({ "0", "4", "02", "2.0", "" }) do
+    assert(not pcall(require("main").parse_args,
+      { "--lua", "/x", "--dependency-graph-depth", depth, "a" }))
+  end
+  assert(not pcall(require("main").parse_args,
+    { "--lua", "/x", "--dependency-graph-depth", "1",
+      "--dependency-graph-depth", "2", "a" }))
 end)
 
 T.test("U14 finding codes and canonical order", function()

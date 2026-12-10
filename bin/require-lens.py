@@ -351,7 +351,7 @@ def respond(op, raw, interpreter, lua, probe_path, base_env,
 
 
 def run(lua, bundle, output_format, module, redact=False, source_dependencies=False,
-        dependency_graph=False):
+        dependency_graph=False, dependency_graph_depth=None):
     env = os.environ.copy()
     suppressed = []
     for name in sorted(env):
@@ -365,8 +365,10 @@ def run(lua, bundle, output_format, module, redact=False, source_dependencies=Fa
         command.append("--redact")
     if source_dependencies and not dependency_graph:
         command.append("--source-dependencies")
-    if dependency_graph:
+    if dependency_graph or dependency_graph_depth is not None:
         command.append("--dependency-graph")
+    if dependency_graph_depth is not None:
+        command.extend(["--dependency-graph-depth", str(dependency_graph_depth)])
     command.extend(["--", module])
     probe_path = bundle.parent / "compile-probe.lua"
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
@@ -435,6 +437,8 @@ def main():
                         help="list literal require calls in the selected source file")
     parser.add_argument("--dependency-graph", action="store_true",
                         help="resolve direct literal calls from the selected source")
+    parser.add_argument("--dependency-graph-depth", type=int, choices=(1, 2, 3),
+                        help="emit a recursive graph (schema v4), bounded to depth 1-3")
     parser.add_argument("module")
     args = parser.parse_args()
     if not args.lua.is_absolute() or not args.lua.is_file():
@@ -448,7 +452,8 @@ def main():
         parser.error("bundle missing; build it with tools/bundle.lua or use a release archive")
     try:
         return run(args.lua, bundle, args.format, args.module, args.redact,
-                   args.source_dependencies, args.dependency_graph)
+                   args.source_dependencies, args.dependency_graph,
+                   args.dependency_graph_depth)
     except (OSError, ValueError) as exc:
         parser.error(f"could not run diagnosis: {exc}")
 

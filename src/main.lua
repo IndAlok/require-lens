@@ -28,7 +28,7 @@ for _, name in ipairs(INIT_NAMES) do INIT_SET[name] = true end
 
 function M.usage()
   return table.concat({
-    "Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--dependency-graph] MODULE",
+    "Usage: require-lens --lua /absolute/path/to/lua [--format text|json] [--dependency-graph] [--dependency-graph-depth 1|2|3] MODULE",
     "",
     "Explain how a fresh stock Lua process would resolve one module.",
     "",
@@ -38,6 +38,7 @@ function M.usage()
     "  --redact        redact paths and recognized secret values before sharing",
     "  --source-dependencies  list literal require calls in the selected source file",
     "  --dependency-graph  resolve direct literal require calls from the selected source",
+    "  --dependency-graph-depth N  opt in to a recursive graph, with maximum depth 1-3",
     "  -h, --help       Show this help and exit 0",
     "      --version    Show the version and exit 0",
     "  --               End options; the next argument is the module name",
@@ -98,7 +99,8 @@ local function parse_args(raw)
   if version_seen then return { action = "version", internal_suppressed = internal_suppressed } end
 
   local options = { format = "text", lua = nil, redact = false,
-    source_dependencies = false, dependency_graph = false }
+    source_dependencies = false, dependency_graph = false,
+    dependency_graph_depth = nil }
   local seen = {}
   local operands = {}
   local i = 1
@@ -126,7 +128,8 @@ local function parse_args(raw)
       seen["--dependency-graph"] = true
       options.dependency_graph = true
       options.source_dependencies = true
-    elseif not options_done and (arg == "--lua" or arg == "--format") then
+    elseif not options_done and (arg == "--lua" or arg == "--format"
+        or arg == "--dependency-graph-depth") then
       if seen[arg] then
         util.fail("usage", "option " .. arg .. " was given more than once")
       end
@@ -135,7 +138,13 @@ local function parse_args(raw)
       if value == nil or value == "--" then
         util.fail("usage", "option " .. arg .. " requires a value")
       end
-      options[arg:sub(3)] = value
+      local key = arg:sub(3)
+      if key == "dependency-graph-depth" then key = "dependency_graph_depth" end
+      options[key] = value
+      if key == "dependency_graph_depth" then
+        options.dependency_graph = true
+        options.source_dependencies = true
+      end
       i = i + 1
     elseif not options_done then
       local matched, value = option_value(arg, "--lua")
@@ -153,10 +162,24 @@ local function parse_args(raw)
           seen["--format"] = true
           if value == "" then util.fail("usage", "option --format requires a value") end
           options.format = value
-        elseif arg:sub(1, 1) == "-" then
-          util.fail("usage", "unknown option '" .. arg .. "'")
         else
-          operands[#operands + 1] = arg
+          matched, value = option_value(arg, "--dependency-graph-depth")
+          if matched then
+            if seen["--dependency-graph-depth"] then
+              util.fail("usage", "option --dependency-graph-depth was given more than once")
+            end
+            seen["--dependency-graph-depth"] = true
+            if value == "" then
+              util.fail("usage", "option --dependency-graph-depth requires a value")
+            end
+            options.dependency_graph_depth = value
+            options.dependency_graph = true
+            options.source_dependencies = true
+          elseif arg:sub(1, 1) == "-" then
+            util.fail("usage", "unknown option '" .. arg .. "'")
+          else
+            operands[#operands + 1] = arg
+          end
         end
       end
     else
@@ -172,6 +195,12 @@ local function parse_args(raw)
     util.fail("usage", "invalid --format '" .. options.format
       .. "'; accepted values are 'text' and 'json'")
   end
+  if options.dependency_graph_depth ~= nil then
+    if not options.dependency_graph_depth:match("^[1-3]$") then
+      util.fail("usage", "--dependency-graph-depth must be 1, 2, or 3")
+    end
+    options.dependency_graph_depth = tonumber(options.dependency_graph_depth)
+  end
   if #operands == 0 then
     util.fail("usage", "exactly one module name is required per diagnosis")
   elseif #operands > 1 then
@@ -183,6 +212,8 @@ local function parse_args(raw)
     redact = options.redact,
     source_dependencies = options.source_dependencies,
     dependency_graph = options.dependency_graph,
+    dependency_graph_depth = options.dependency_graph_depth,
+    recursive_dependency_graph = seen["--dependency-graph-depth"] == true,
     module = operands[1], internal_suppressed = internal_suppressed,
   }
 end
@@ -385,8 +416,14 @@ function M.run(raw_args, env, io_tables, version)
   end
   local report = rules.diagnose(ctx, resolution, adapter, runtime)
   if parsed.dependency_graph then
-    report.schema_version = 3
-    report.dependency_graph = dependency_graph.build(ctx, resolution, adapter, report)
+    if parsed.recursive_dependency_graph then
+      report.schema_version = 4
+      report.dependency_graph = dependency_graph.build(ctx, resolution, adapter, report,
+        runtime, parsed.dependency_graph_depth, true)
+    else
+      report.schema_version = 3
+      report.dependency_graph = dependency_graph.build(ctx, resolution, adapter, report)
+    end
   end
   if parsed.redact then
     local redacted, redact_err = render.redact(report, {

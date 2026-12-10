@@ -62,11 +62,14 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
                            "require-lens-report-v2.schema.json")
     installed_schema_v3 = (prefix / "share/doc/require-lens/docs/schemas/"
                            "require-lens-report-v3.schema.json")
+    installed_schema_v4 = (prefix / "share/doc/require-lens/docs/schemas/"
+                           "require-lens-report-v4.schema.json")
     installed_snapshot_schema = (prefix / "share/doc/require-lens/docs/schemas/"
                                  "require-lens-snapshot-v1.schema.json")
     assert installed_schema.is_file()
     assert installed_schema_v2.is_file()
     assert installed_schema_v3.is_file()
+    assert installed_schema_v4.is_file()
     assert installed_snapshot_schema.is_file()
     assert ((prefix / "share/require-lens/diagnostics.lua").read_bytes()
             == (REPO / "src/diagnostics.lua").read_bytes())
@@ -103,6 +106,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert not installed_schema.exists()
     assert not installed_schema_v2.exists()
     assert not installed_schema_v3.exists()
+    assert not installed_schema_v4.exists()
     subcases.append({"id": "R15.source", "status": "pass",
                      "detail": "source install, independence, uninstall"})
 
@@ -125,6 +129,7 @@ def run(version: str, tmp: Path, subcases: list[dict]) -> None:
     assert (release_dir / "docs/schemas/require-lens-report-v1.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-report-v2.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-report-v3.schema.json").is_file()
+    assert (release_dir / "docs/schemas/require-lens-report-v4.schema.json").is_file()
     assert (release_dir / "docs/schemas/require-lens-snapshot-v1.schema.json").is_file()
     assert (release_dir / "share/require-lens/diagnostics.lua").is_file()
     assert (release_dir / "share/require-lens/compile-probe.lua").is_file()

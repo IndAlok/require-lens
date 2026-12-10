@@ -376,7 +376,7 @@ function M.redact(report, context)
 
   local module_replacements = {}
   local schema_version = rawget(report, "schema_version")
-  if schema_version == 2 or schema_version == 3 then
+  if schema_version == 2 or schema_version == 3 or schema_version == 4 then
     local module_names = {}
     local used_module_names = {}
     local top_module = rawget(report, "module")
@@ -481,8 +481,15 @@ local function append_dependency_graph(lines, graph, redacted)
   lines[#lines + 1] = '    "complete": false,'
   lines[#lines + 1] = '    "truncated": ' .. tostring(graph.truncated) .. ","
   lines[#lines + 1] = '    "depth": ' .. tostring(graph.depth) .. ","
-  lines[#lines + 1] = '    "limits": { "nodes": '
-    .. tostring(graph.limits.nodes) .. ', "edges": ' .. tostring(graph.limits.edges) .. " },"
+  if graph.limits.child_source_scans ~= nil then
+    lines[#lines + 1] = '    "limits": { "nodes": '
+      .. tostring(graph.limits.nodes) .. ', "edges": ' .. tostring(graph.limits.edges)
+      .. ', "child_source_scans": ' .. tostring(graph.limits.child_source_scans) .. " },"
+    lines[#lines + 1] = '    "source_scans": ' .. tostring(graph.source_scans) .. ","
+  else
+    lines[#lines + 1] = '    "limits": { "nodes": '
+      .. tostring(graph.limits.nodes) .. ', "edges": ' .. tostring(graph.limits.edges) .. " },"
+  end
   if #graph.nodes == 0 then
     lines[#lines + 1] = '    "nodes": [],'
   else
@@ -494,6 +501,9 @@ local function append_dependency_graph(lines, graph, redacted)
       lines[#lines + 1] = '        "module": ' .. q(item.module) .. ","
       lines[#lines + 1] = '        "depth": ' .. tostring(item.depth) .. ","
       lines[#lines + 1] = '        "status": ' .. q(item.status) .. ","
+      if item.scan_status ~= nil then
+        lines[#lines + 1] = '        "scan_status": ' .. q(item.scan_status) .. ","
+      end
       lines[#lines + 1] = '        "selected": '
         .. selected_json(item.selected, "        ", redacted)
       lines[#lines + 1] = "      }" .. comma
@@ -737,14 +747,21 @@ function M.text(report)
   if report.dependency_graph ~= nil then
     local graph = report.dependency_graph
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "Direct dependency graph (incomplete):"
+    lines[#lines + 1] = graph.source_scans ~= nil
+      and ("Recursive dependency graph (incomplete, depth " .. tostring(graph.depth) .. "):")
+      or "Direct dependency graph (incomplete):"
+    if graph.source_scans ~= nil then
+      lines[#lines + 1] = "  Child Lua sources scanned: " .. tostring(graph.source_scans)
+    end
     for _, item in ipairs(graph.nodes) do
       local selected = item.selected
       local location = selected and selected.path
         and (" at " .. display(selected.path))
         or (selected and (" via " .. display(selected.stage)) or "")
-      lines[#lines + 1] = string.format("  [%d] %s: %s%s",
-        item.id, display(item.module), display(item.status), location)
+      local scan_note = item.scan_status ~= nil
+        and ("; source scan: " .. display(item.scan_status)) or ""
+      lines[#lines + 1] = string.format("  [%d] %s: %s%s%s",
+        item.id, display(item.module), display(item.status), location, scan_note)
     end
     for _, edge in ipairs(graph.edges) do
       local target = edge.to and ("[" .. tostring(edge.to) .. "]") or "[not expanded]"

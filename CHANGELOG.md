@@ -12,6 +12,9 @@
   metadata/results, and a Fennel cache evidence adapter.
 - Added opt-in literal `require` call evidence in report schema v2. The bounded
   lexical scan is explicitly incomplete and does not resolve or load modules.
+- Added direct dependency resolution in schema v3 and an opt-in, depth-limited
+  recursive graph in schema v4. Child Lua files are compile-checked without
+  running their chunks; node, edge, source-scan, and depth limits are reported.
 - Clarified the `package.searchpath` comparison and Lua 5.4 source-versus-binary
   compatibility example.
 

@@ -73,6 +73,12 @@ computed names, aliases, and all transitive behavior can make the graph
 incomplete. The graph always declares itself incomplete. See the
 [report schema](report-schema.md) for field and status meanings.
 
+For bounded transitive evidence, use `--dependency-graph-depth 1`, `2`, or `3`.
+This emits schema v4 and compile-checks selected child Lua source before
+scanning it. The chunks are discarded without invocation. The mode retains the
+same static limitations and applies fixed node, edge, source-scan, and depth
+budgets; custom searchers are not called.
+
 The scan is lexical evidence, not an AST. It can include a call that is
 conditional or whose `require` name is locally shadowed. It can miss aliases,
 calls through `_G`, parenthesized function expressions, generated code and

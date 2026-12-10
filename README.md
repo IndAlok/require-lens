@@ -31,6 +31,11 @@ explicitly enabled. Tracing executes the application's callbacks in that
 process; the default CLI does not. See the [library API](docs/library-api.md)
 and [snapshot schema](docs/schemas/require-lens-snapshot-v1.schema.json).
 
+For static source dependencies, `--dependency-graph` resolves direct literal
+calls; `--dependency-graph-depth 1|2|3` opts into bounded recursive source
+scanning and emits report schema v4. Both modes compile source without invoking
+module chunks and mark the graph incomplete.
+
 ## Install
 
 Download the Linux archive and `SHA256SUMS` from

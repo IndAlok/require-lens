@@ -242,6 +242,12 @@ def smoke(lua, extracted, tmp):
         'local dependency = require("portable.dep")\n'
         'local f = assert(io.open("SOURCE-RAN", "w")); f:close(); return true\n'
     )
+    (first / "portable").mkdir()
+    (first / "portable/dep.lua").write_text(
+        'local leaf = require("portable.leaf")\n'
+        'local f = assert(io.open("SOURCE-RAN", "w")); f:close(); return leaf\n'
+    )
+    (first / "portable/leaf.lua").write_text("return true\n")
     safe_report = scan("source_safe", 0, source_dependencies=True)
     assert safe_report["schema_version"] == 2
     assert safe_report["source_analysis"]["literal_requires"] == [
@@ -259,6 +265,19 @@ def smoke(lua, extracted, tmp):
     assert graph["dependency_graph"]["complete"] is False
     assert graph["dependency_graph"]["nodes"][1]["module"] == "portable.dep"
     assert not safe_marker.exists(), "portable graph inspection executed source"
+    recursive = subprocess.run(
+        [*command, "--dependency-graph-depth", "2", "source_safe"],
+        cwd=cwd, env=env, capture_output=True, timeout=15)
+    assert recursive.returncode == 0, (recursive.stdout, recursive.stderr)
+    recursive_report = json.loads(recursive.stdout)
+    recursive_graph = recursive_report["dependency_graph"]
+    assert recursive_report["schema_version"] == 4
+    assert recursive_graph["source_scans"] == 1
+    assert [node["module"] for node in recursive_graph["nodes"]] == [
+        "source_safe", "portable.dep", "portable.leaf"]
+    assert [node["scan_status"] for node in recursive_graph["nodes"]] == [
+        "partial", "partial", "depth-limit"]
+    assert not safe_marker.exists(), "portable recursive graph executed source"
     (first / "source_bad.lua").write_text("local = not valid Lua\n")
     bad_report = scan("source_bad", 1)
     bad_finding = next(f for f in bad_report["findings"] if f["code"] == "LUA_FILE")

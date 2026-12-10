@@ -16,13 +16,15 @@ REPO = Path(__file__).resolve().parents[1]
 SCHEMA_V1 = REPO / "docs" / "schemas" / "require-lens-report-v1.schema.json"
 SCHEMA_V2 = REPO / "docs" / "schemas" / "require-lens-report-v2.schema.json"
 SCHEMA_V3 = REPO / "docs" / "schemas" / "require-lens-report-v3.schema.json"
+SCHEMA_V4 = REPO / "docs" / "schemas" / "require-lens-report-v4.schema.json"
 SNAPSHOT_SCHEMA = REPO / "docs" / "schemas" / "require-lens-snapshot-v1.schema.json"
 LAUNCHERS = (REPO / "bin" / "require-lens", REPO / "bin" / "require-lens.py")
 
 
 def run_report(launcher: Path, lua: Path, module: str, cwd: Path,
                lua_path: str, cpath: str, redact: bool = False,
-               source_dependencies: bool = False, dependency_graph: bool = False):
+               source_dependencies: bool = False, dependency_graph: bool = False,
+               dependency_graph_depth: int | None = None):
     command = [str(launcher), "--lua", str(lua), "--format", "json"]
     if launcher.suffix == ".py":
         command.insert(0, sys.executable)
@@ -32,6 +34,8 @@ def run_report(launcher: Path, lua: Path, module: str, cwd: Path,
         command.append("--source-dependencies")
     if dependency_graph:
         command.append("--dependency-graph")
+    if dependency_graph_depth is not None:
+        command.extend(["--dependency-graph-depth", str(dependency_graph_depth)])
     command.append(module)
     env = {
         "LC_ALL": "C",
@@ -203,6 +207,22 @@ def check_invalid_v3_documents(validator: Draft202012Validator, report: dict) ->
             raise AssertionError("v3 schema accepted %s" % label)
 
 
+def check_invalid_v4_documents(validator: Draft202012Validator, report: dict) -> None:
+    invalid = []
+    wrong_version = json.loads(json.dumps(report))
+    wrong_version["schema_version"] = 3
+    invalid.append(("v3 version with recursive graph fields", wrong_version))
+    over_depth = json.loads(json.dumps(report))
+    over_depth["dependency_graph"]["depth"] = 4
+    invalid.append(("depth above the hard limit", over_depth))
+    bad_scan = json.loads(json.dumps(report))
+    bad_scan["dependency_graph"]["nodes"][0]["scan_status"] = "complete"
+    invalid.append(("unknown source-scan state", bad_scan))
+    for label, document in invalid:
+        if validator.is_valid(document):
+            raise AssertionError("v4 schema accepted %s" % label)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lua", required=True, type=Path)
@@ -216,14 +236,17 @@ def main() -> int:
     schema_v1 = json.loads(SCHEMA_V1.read_text(encoding="utf-8"))
     schema_v2 = json.loads(SCHEMA_V2.read_text(encoding="utf-8"))
     schema_v3 = json.loads(SCHEMA_V3.read_text(encoding="utf-8"))
+    schema_v4 = json.loads(SCHEMA_V4.read_text(encoding="utf-8"))
     snapshot_schema = json.loads(SNAPSHOT_SCHEMA.read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema_v1)
     Draft202012Validator.check_schema(schema_v2)
     Draft202012Validator.check_schema(schema_v3)
+    Draft202012Validator.check_schema(schema_v4)
     Draft202012Validator.check_schema(snapshot_schema)
     validator = Draft202012Validator(schema_v1)
     validator_v2 = Draft202012Validator(schema_v2)
     validator_v3 = Draft202012Validator(schema_v3)
+    validator_v4 = Draft202012Validator(schema_v4)
     snapshot_validator = Draft202012Validator(snapshot_schema)
     passed = 0
     with tempfile.TemporaryDirectory(prefix="require-lens-schema-") as temp:
@@ -232,7 +255,10 @@ def main() -> int:
         module_dir.mkdir()
         (module_dir / "schema_source.lua").write_text(
             'local dependency = require("schema_dep")\nreturn true\n', encoding="utf-8")
-        (module_dir / "schema_dep.lua").write_text("return true\n", encoding="utf-8")
+        (module_dir / "schema_dep.lua").write_text(
+            'local dependency = require("schema_leaf")\nreturn true\n', encoding="utf-8")
+        (module_dir / "schema_leaf.lua").write_text(
+            'local dependency = require("schema_dep")\nreturn true\n', encoding="utf-8")
         empty = root / "empty"
         empty.mkdir()
         empty_lua = str(empty / "?.lua")
@@ -260,6 +286,40 @@ def main() -> int:
                 validate(validator, report, "%s via %s" % (label, launcher.name))
                 if redact and report.get("redacted") is not True:
                     raise AssertionError("redacted report marker is absent")
+                passed += 1
+
+            for label, redact in (("recursive dependency graph", False),
+                                  ("redacted recursive dependency graph", True)):
+                status, report, output = run_report(
+                    launcher, args.lua, "schema_source", root,
+                    str(module_dir / "?.lua"), empty_c, redact=redact,
+                    dependency_graph_depth=3,
+                )
+                if status != 0:
+                    raise AssertionError("%s returned %s" % (label, status))
+                validate(validator_v4, report, "%s via %s" % (label, launcher.name))
+                graph = report["dependency_graph"]
+                if report["schema_version"] != 4 or graph["depth"] != 3:
+                    raise AssertionError("recursive graph did not select schema v4")
+                if graph["source_scans"] != 2 or graph["truncated"]:
+                    raise AssertionError("recursive graph source-scan accounting is wrong")
+                validate_graph_invariants(report)
+                relations = [edge["relation"] for edge in graph["edges"]]
+                if relations != ["new", "new", "cycle"]:
+                    raise AssertionError("recursive graph did not identify the dependency cycle")
+                if not redact:
+                    if [node["module"] for node in graph["nodes"]] != [
+                        "schema_source", "schema_dep", "schema_leaf"
+                    ]:
+                        raise AssertionError("recursive graph node order is not stable")
+                    check_invalid_v4_documents(validator_v4, report)
+                    passed += 4
+                else:
+                    encoded = output.decode("utf-8")
+                    if any(name in encoded for name in ("schema_source", "schema_dep", "schema_leaf")):
+                        raise AssertionError("redacted v4 report retained module identifiers")
+                    if "path_hex" in encoded or str(module_dir) in encoded:
+                        raise AssertionError("redacted v4 report retained source paths")
                 passed += 1
 
             for label, module, lua_path, redact in (

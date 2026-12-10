@@ -75,6 +75,24 @@ is truncated, the graph says so; `complete` is always `false` because lexical
 scanning and static resolution cannot establish the full runtime dependency
 graph. V1 and v2 remain unchanged when the graph option is not requested.
 
+## Schema v4: bounded recursive dependency resolution
+
+Passing `--dependency-graph-depth 1`, `2`, or `3` opts into schema v4,
+validated by
+[`schemas/require-lens-report-v4.schema.json`](schemas/require-lens-report-v4.schema.json).
+It preserves the v1 resolution fields and v2 source evidence while adding a
+depth-limited graph. Selected child Lua source files are compiled without
+invoking their chunks, then scanned for direct literal `require` calls. Custom
+searchers, computed names, and runtime-only behavior remain outside the model.
+
+The graph records each node's `scan_status` and the number of child files
+scanned. It caps traversal at 32 nodes, 64 edges, eight child-source scans, and
+depth three. `truncated` is true when a resource budget or source scanner limit
+prevents collecting all evidence; reaching the requested depth is reported as
+`depth-limit` on eligible leaf nodes. The graph always sets `complete` to
+`false`. A candidate is a static selection, not proof of a successful load.
+The existing `--dependency-graph` command and schema v3 remain unchanged.
+
 ## Selection
 
 `selected` is JSON `null` when no selection is established. A built-in
