@@ -37,6 +37,8 @@
   actual loader selection and list the uninspected search mechanisms. Empty
   whole path tags are distinguished from empty search-list components; repeated
   active tags remain uncertain.
+- Added a reproducible Linux benchmark harness for resolution, search paths,
+  repeated checks, reports, snapshots, source-load tracing and native evidence.
 
 ## 1.0.0
 

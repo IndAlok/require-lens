@@ -25,7 +25,7 @@ FENNEL_ARCHIVE := fennel-$(FENNEL_REV).tar.gz
 FENNEL_DIR := $(DEPS)/fennel-1.6.1
 LPEG_1_1_0_SHA := 4b155d67d2246c1ffa7ad7bc466c1ea899bbc40fef0257cc9c03cecbaed4352a
 
-.PHONY: help bootstrap build test test-matrix test-fennel test-neovim test-openresty demo demo-fennel demo-native-dependencies dist install uninstall verify-release fennel
+.PHONY: help bootstrap build test test-matrix test-fennel test-neovim test-openresty bench demo demo-fennel demo-native-dependencies dist install uninstall verify-release fennel
 
 help:
 	@printf '%s\n' \
@@ -37,6 +37,7 @@ help:
 	  '  make test-fennel          run the pinned Fennel integration on Lua 5.4' \
 	  '  make test-neovim          test adapters on pinned Neovim releases' \
 	  '  make test-openresty       build pinned OpenResty and test worker adapter' \
+	  '  make bench LUA=...        run bounded Linux performance benchmarks' \
 	  '  make demo                 show a native module ABI mismatch' \
 	  '  make demo-fennel          run the Fennel searcher/cache demonstration' \
 	  '  make demo-native-dependencies show embedded native provider diagnostics' \
@@ -96,6 +97,10 @@ test-neovim:
 
 test-openresty:
 	@tools/test-openresty.sh
+
+bench: build
+	@test -n "$(LUA)" || { printf 'usage: make bench LUA=/absolute/path/to/lua\n' >&2; exit 2; }
+	@python3 tools/benchmark.py --lua "$(LUA)"
 
 demo:
 	@examples/lpeg/demo.sh

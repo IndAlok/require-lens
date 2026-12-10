@@ -154,6 +154,7 @@ provides `make install` and `make uninstall`.
 | `make test-fennel` | Run the pinned Fennel integration on Lua 5.4 |
 | `make test-neovim` | Test the adapter on pinned Neovim 0.12.6 and 0.13.0 releases |
 | `make test-openresty` | Build signed, pinned OpenResty and test worker behavior with code cache on and off |
+| `make bench LUA=/path/to/lua` | Measure Linux resolution, reporting, native inspection and tracing costs |
 | `make demo` | Show a native module ABI mismatch |
 | `make demo-fennel` | Run the Fennel searcher and cache demonstration |
 | `make dist` | Build the Linux archive and checksums |
@@ -178,6 +179,7 @@ provides `make install` and `make uninstall`.
 - [Lua source checks](docs/source-analysis.md)
 - [Native Lua API hints](docs/abi-diagnostics.md)
 - [Native dependency candidates](docs/native-dependencies.md)
+- [Performance measurements](docs/performance.md)
 - [Security model](docs/security.md)
 - [ABI demo](docs/demo.md)
 - [Testing and parser fuzz smoke](docs/testing.md)

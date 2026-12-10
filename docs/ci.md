@@ -26,7 +26,9 @@ The workflow runs five required checks before building release artifacts:
   installs. R19 checks matching, mismatched and prefixed bytecode against real
   `require()` behavior; R20 compares source compilation and BOM/shebang
   behavior against real `require()`. R21 checks optional literal dependency
-  evidence against both launchers without invoking module chunks.
+  evidence against both launchers without invoking module chunks. It also runs
+  the Linux performance suite on Lua 5.4.8 and uploads JSON results, including
+  comparison with the tagged v1.0.0 source when compatible.
 - Portable archive smoke tests on Linux x64/ARM64, macOS x64/ARM64 and Windows
   x64/ARM64, using a representative Lua version on each platform.
 - Draft 2020-12 schema checks against actual v1, v2, v3 and v4 JSON emitted by both

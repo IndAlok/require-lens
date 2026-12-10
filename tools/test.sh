@@ -23,6 +23,8 @@ done
 [[ -f build/require-lens.lua ]] || tools/bundle.sh >/dev/null
 printf '== portable archive extraction tests ==\n'
 python3 tests/test_portable_ci.py >/dev/null
+printf '== benchmark harness tests ==\n'
+python3 tests/test_benchmark.py >/dev/null
 check_dir=$(mktemp -d)
 trap 'rm -rf -- "$check_dir"' EXIT
 .deps/lua-5.3.6/bin/lua tools/bundle.lua src "$check_dir/bundle-a.lua" "$(cat VERSION)"
